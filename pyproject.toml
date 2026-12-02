@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "spd-ops"
+version = "0.1.0"
+description = "Optional fused CPU (C++/OpenMP), Apple Metal (MPS), and CUDA/ROCm (Triton) kernels for SPD Learn"
+readme = "README.md"
+license = { text = "BSD-3-Clause" }
+authors = [{ name = "Bruno Aristimunha" }]
+requires-python = ">=3.11"
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/spdlearn/spd-ops"
+Repository = "https://github.com/spdlearn/spd-ops"
+Issues = "https://github.com/spdlearn/spd-ops/issues"
+
+[project.optional-dependencies]
+tests = ["pytest>=8.0", "mpmath>=1.3"]
+
+[tool.setuptools]
+packages = ["spd_ops"]
+
+[tool.setuptools.package-data]
+spd_ops = ["_csrc/*.cpp", "_csrc/*.h"]
