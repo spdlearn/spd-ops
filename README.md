@@ -98,9 +98,35 @@ End-to-end MPS: `SPDNet (B=64, C=22)` training step **1.13×** (`4.235→3.733 m
 - **Small 2-D CPU GEVD forward + backward:** `(8, 8)` **2.74×–3.25×** (`177→54 µs`), `(16, 16)` **2.08×–2.59×**, `(32, 32)` **1.67×–1.84×**.
 - **Batched CPU GEVD forward + backward:** **1.06×–1.15×** end-to-end (`eigh` is ~68% of total time).
 
+## Reproducible Experimentation & Figures
+
+Run the 5-experiment suite (Loewner cancellation audit vs. 256-bit `mpmath`, ill-conditioned GEVD preconditioning, kernel microbenchmarks, end-to-end AIRM latency/VRAM, `SPDNet` & `SPDBatchNormMeanVar` training + 10-step loss parity, and stage-level breakdown) on any backend:
+
+```bash
+python benchmarks/run_benchmarks.py --device cpu  --out benchmarks/results/cpu.json
+python benchmarks/run_benchmarks.py --device mps  --out benchmarks/results/mps.json
+python benchmarks/run_benchmarks.py --device cuda --out benchmarks/results/cuda.json
+python benchmarks/plot_results.py --results-dir benchmarks/results
+```
+
+![Numerical stability and congruence preconditioning](benchmarks/results/fig1_stability_and_conditioning.png)
+
+![Cross-backend kernel speedups, end-to-end AIRM latency, and stage breakdown](benchmarks/results/fig2_speedups_and_breakdown.png)
+
+### Real Model Training & 10-Step Loss Equivalence (`float32`, median of 5 × 15 iters)
+
+| Model | Shape `(B, C)` | CPU (`PyTorch → +spd_ops`) | Apple MPS (`PyTorch → +Metal`) | Max 10-step loss diff |
+| --- | --- | ---: | ---: | ---: |
+| `SPDNet` | `(64, 22)` | `1.934 → 1.753 ms` (**1.10×**) | `3.286 → 3.137 ms` (**1.05×**) | `1.19e-07`–`2.38e-07` |
+| `SPDNet` | `(32, 64)` | `4.023 → 3.764 ms` (**1.07×**) | `2.863 → 2.824 ms` (**1.01×**) | `1.19e-07`–`2.38e-07` |
+| `SPDBatchNormMeanVar` | `(64, 22)` | `5.334 → 4.541 ms` (**1.17×**) | `9.042 → 8.739 ms` (**1.03×**) | `0.00e+00` |
+| `SPDBatchNormMeanVar` | `(32, 64)` | `20.660 → 18.268 ms` (**1.13×**) | `17.992 → 17.773 ms` (**1.01×**) | `0.00e+00` |
+
 ## Colab Notebook
 
-See [`notebooks/colab_gpu_benchmark.ipynb`](notebooks/colab_gpu_benchmark.ipynb) for a self-contained Google Colab GPU notebook that reproduces all CUDA tests and benchmarks.
+Open directly in Google Colab: [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/spdlearn/spd-ops/blob/main/notebooks/colab_gpu_benchmark.ipynb)
+
+See [`notebooks/colab_gpu_benchmark.ipynb`](notebooks/colab_gpu_benchmark.ipynb) for a self-contained GPU notebook that reproduces all CUDA tests and benchmarks.
 
 ## References
 
