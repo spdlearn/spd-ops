@@ -333,11 +333,17 @@ def test_gradcheck_all_spd_learn_ops_with_spd_ops_enabled():
         for upper in (True, False):
             for pn in (True, False):
                 assert torch.autograd.gradcheck(
-                    lambda x: sl_func.sym_to_upper(x, preserve_norm=pn, upper=upper), (X_raw,)
+                    lambda x, pn=pn, upper=upper: sl_func.sym_to_upper(
+                        x, preserve_norm=pn, upper=upper
+                    ),
+                    (X_raw,),
                 )
                 v_in = torch.randn(2, 10, dtype=torch.float64, requires_grad=True)
                 assert torch.autograd.gradcheck(
-                    lambda v: sl_func.vec_to_sym(v, preserve_norm=pn, upper=upper), (v_in,)
+                    lambda v, pn=pn, upper=upper: sl_func.vec_to_sym(
+                        v, preserve_norm=pn, upper=upper
+                    ),
+                    (v_in,),
                 )
 
         # AIRM GEVD functions (via fused phi/psi Hadamard + small_gevd_reduce)

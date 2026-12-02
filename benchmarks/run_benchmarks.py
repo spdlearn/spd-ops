@@ -211,7 +211,65 @@ def exp1_numerical_stability(device: str) -> Dict[str, Any]:
             }
         )
 
-    return {"dtype": str(dtype), "loewner_cancellation": loewner_sweep, "conditioning": cond_rows}
+    # 1c. Backward gradient accuracy on near-degenerate spectrum (P=I, Q=2I + eps*E)
+    # Compares analytical d/dP, d/dQ against central finite differences in fp64.
+    grad_rows = []
+    for gap in [1e-1, 1e-4, 1e-8, 0.0]:
+        I4 = torch.eye(4, dtype=torch.float64)
+        E4 = _rand_sym(4, 4, device="cpu", dtype=torch.float64, seed=77)
+        P_base = (I4 + 1e-2 * _rand_sym(4, 4, device="cpu", dtype=torch.float64, seed=78)).to(device=device, dtype=dtype)
+        Q_base = (2.0 * I4 + gap * E4).to(device=device, dtype=dtype)
+        V_base = _rand_sym(4, 4, device=device, dtype=dtype, seed=79)
+        W_loss = _rand_sym(4, 4, device=device, dtype=dtype, seed=80)
+
+        # Reference central finite difference in fp64 on CPU
+        def _fd_grad(fn64, P64, Q64):
+            eps_fd = 1e-6
+            gP = torch.zeros_like(P64)
+            gQ = torch.zeros_like(Q64)
+            for i in range(4):
+                for j in range(4):
+                    dM = torch.zeros_like(P64)
+                    dM[i, j] = eps_fd
+                    gP[i, j] = ((fn64(P64 + dM, Q64) - fn64(P64 - dM, Q64)) * W_loss.cpu().double()).sum() / (2 * eps_fd)
+                    gQ[i, j] = ((fn64(P64, Q64 + dM) - fn64(P64, Q64 - dM)) * W_loss.cpu().double()).sum() / (2 * eps_fd)
+            return gP, gQ
+
+        for op_name, op_fn in [
+            ("log_map", lambda p, q: F.log_map_airm(p, q)),
+            (
+                "transport",
+                lambda p, q: F.parallel_transport_airm(
+                    V_base.to(device=p.device).to(dtype=p.dtype), p, q
+                ),
+            ),
+        ]:
+            gP_ref, gQ_ref = _fd_grad(op_fn, P_base.cpu().double(), Q_base.cpu().double())
+            with spd_ops.enabled():
+                p = P_base.detach().clone().requires_grad_(True)
+                q = Q_base.detach().clone().requires_grad_(True)
+                y = op_fn(p, q)
+                (y * W_loss).sum().backward()
+                assert p.grad is not None and q.grad is not None
+                finite = bool(torch.isfinite(p.grad).all() and torch.isfinite(q.grad).all())
+                rel_p = float((p.grad.cpu().double() - gP_ref).norm() / gP_ref.norm().clamp_min(1e-30))
+                rel_q = float((q.grad.cpu().double() - gQ_ref).norm() / gQ_ref.norm().clamp_min(1e-30))
+            grad_rows.append(
+                {
+                    "op": op_name,
+                    "gap": gap,
+                    "finite": finite,
+                    "rel_err_dP": rel_p,
+                    "rel_err_dQ": rel_q,
+                }
+            )
+
+    return {
+        "dtype": str(dtype),
+        "loewner_cancellation": loewner_sweep,
+        "conditioning": cond_rows,
+        "degenerate_gradients": grad_rows,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -542,6 +600,79 @@ def exp5_stage_breakdown(device: str) -> Dict[str, Any]:
     }
 
 
+# ---------------------------------------------------------------------------
+# Experiment 6: Eager PyTorch vs spd-ops vs torch.compile (Inductor)
+# ---------------------------------------------------------------------------
+
+
+def exp6_torch_compile(device: str) -> List[Dict[str, Any]]:
+    """Compare eager PyTorch, spd-ops, and torch.compile on standalone Loewner & GEVD."""
+    rows: List[Dict[str, Any]] = []
+    if device == "mps":
+        return rows  # Inductor does not target MPS
+
+    s = (torch.rand(32, 64, dtype=torch.float32, device=device) + 0.1).contiguous()
+    P = _rand_spd(32, 64, 64, device=device, seed=60)
+    Q = _rand_spd(32, 64, 64, device=device, seed=61)
+
+    for name, fn_eager, fn_ops in [
+        ("loewner_log", lambda: L.loewner_log(s, 1e-6), lambda: spd_ops.loewner_log(s, 1e-6)),
+        ("loewner_power", lambda: L.loewner_power(s, 0.35, 1e-6), lambda: spd_ops.loewner_power(s, 0.35, 1e-6)),
+    ]:
+        spd_ops.disable()
+        t_eager = _bench(fn_eager, device, warmup=8, repeats=5, iters=30)["median_ms"]
+        t_ops = _bench(fn_ops, device, warmup=8, repeats=5, iters=30)["median_ms"]
+        t_comp = float("nan")
+        try:
+            compiled = torch.compile(fn_eager)
+            t_comp = _bench(compiled, device, warmup=5, repeats=5, iters=30)["median_ms"]
+        except Exception:
+            pass
+        rows.append(
+            {
+                "op": name,
+                "shape": [32, 64],
+                "eager_ms": t_eager,
+                "spd_ops_ms": t_ops,
+                "compile_ms": t_comp,
+                "spd_ops_vs_eager": t_eager / t_ops,
+                "spd_ops_vs_compile": (t_comp / t_ops) if not math.isnan(t_comp) else float("nan"),
+            }
+        )
+
+    # Full log_map_airm fwd+bwd: eager vs spd_ops vs torch.compile(backend="inductor")
+    def _run_gevd(fn):
+        def _step():
+            p = P.detach().clone().requires_grad_(True)
+            q = Q.detach().clone().requires_grad_(True)
+            fn(p, q).sum().backward()
+        return _step
+
+    spd_ops.disable()
+    t_eager = _bench(_run_gevd(F.log_map_airm), device, warmup=6, repeats=5, iters=15)["median_ms"]
+    spd_ops.enable()
+    t_ops = _bench(_run_gevd(F.log_map_airm), device, warmup=6, repeats=5, iters=15)["median_ms"]
+    spd_ops.disable()
+    t_comp = float("nan")
+    try:
+        comp_log = torch.compile(F.log_map_airm)
+        t_comp = _bench(_run_gevd(comp_log), device, warmup=5, repeats=5, iters=15)["median_ms"]
+    except Exception:
+        pass
+    rows.append(
+        {
+            "op": "log_map_airm_fwd_bwd",
+            "shape": [32, 64, 64],
+            "eager_ms": t_eager,
+            "spd_ops_ms": t_ops,
+            "compile_ms": t_comp,
+            "spd_ops_vs_eager": t_eager / t_ops,
+            "spd_ops_vs_compile": (t_comp / t_ops) if not math.isnan(t_comp) else float("nan"),
+        }
+    )
+    return rows
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run spd-ops experimentation suite")
     parser.add_argument("--device", choices=["cpu", "mps", "cuda"], default="cpu")
@@ -571,6 +702,7 @@ def main() -> None:
         "exp3_end_to_end_airm": exp3_end_to_end_airm(dev),
         "exp4_model_training": exp4_model_training(dev),
         "exp5_stage_breakdown": exp5_stage_breakdown(dev),
+        "exp6_torch_compile": exp6_torch_compile(dev),
     }
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
@@ -603,6 +735,13 @@ def main() -> None:
         f"  chol+solve={sb['cholesky_and_congruence_ms']:.3f}ms  eigh={sb['eigh_ms']:.3f}ms  solve_B={sb['solve_B_ms']:.3f}ms  "
         f"gemms={sb['bwd_gemms_ms']:.3f}ms  loewner_pt={sb['loewner_phi_pytorch_ms']:.3f}ms -> spd_ops={sb['loewner_phi_spd_ops_ms']:.3f}ms"
     )
+    if results["exp6_torch_compile"]:
+        print("\n--- Exp 6: Eager vs spd-ops vs torch.compile ---")
+        for r in results["exp6_torch_compile"]:
+            print(
+                f"  {r['op']:22s}: eager={r['eager_ms']:.3f}ms  compile={r['compile_ms']:.3f}ms  spd_ops={r['spd_ops_ms']:.3f}ms  "
+                f"({r['spd_ops_vs_eager']:.2f}x vs eager, {r['spd_ops_vs_compile']:.2f}x vs compile)"
+            )
 
 
 if __name__ == "__main__":

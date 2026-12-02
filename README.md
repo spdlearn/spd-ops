@@ -115,12 +115,25 @@ python benchmarks/plot_results.py --results-dir benchmarks/results
 
 ### Real Model Training & 10-Step Loss Equivalence (`float32`, median of 5 × 15 iters)
 
-| Model | Shape `(B, C)` | CPU (`PyTorch → +spd_ops`) | Apple MPS (`PyTorch → +Metal`) | Max 10-step loss diff |
-| --- | --- | ---: | ---: | ---: |
-| `SPDNet` | `(64, 22)` | `1.934 → 1.753 ms` (**1.10×**) | `3.286 → 3.137 ms` (**1.05×**) | `1.19e-07`–`2.38e-07` |
-| `SPDNet` | `(32, 64)` | `4.023 → 3.764 ms` (**1.07×**) | `2.863 → 2.824 ms` (**1.01×**) | `1.19e-07`–`2.38e-07` |
-| `SPDBatchNormMeanVar` | `(64, 22)` | `5.334 → 4.541 ms` (**1.17×**) | `9.042 → 8.739 ms` (**1.03×**) | `0.00e+00` |
-| `SPDBatchNormMeanVar` | `(32, 64)` | `20.660 → 18.268 ms` (**1.13×**) | `17.992 → 17.773 ms` (**1.01×**) | `0.00e+00` |
+| Model | Shape `(B, C)` | CPU (`PyTorch → +spd_ops`) | Apple MPS (`PyTorch → +Metal`) | NVIDIA L4 (`PyTorch → +Triton`) | Max 10-step loss diff |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `SPDNet` | `(64, 22)` | `1.940 → 1.759 ms` (**1.10×**) | `3.365 → 3.277 ms` (**1.03×**) | `5.625 → 5.071 ms` (**1.11×**) | `1.19e-07`–`2.38e-07` |
+| `SPDNet` | `(32, 64)` | `3.853 → 3.638 ms` (**1.06×**) | `2.966 → 2.883 ms` (**1.03×**) | `5.907 → 5.241 ms` (**1.13×**) | `1.19e-07`–`2.38e-07` |
+| `SPDBatchNormMeanVar` | `(64, 22)` | `5.396 → 4.765 ms` (**1.13×**) | `8.678 → 8.372 ms` (**1.04×**) | `13.721 → 12.071 ms` (**1.14×**) | `0.00e+00` |
+| `SPDBatchNormMeanVar` | `(32, 64)` | `20.785 → 18.161 ms` (**1.14×**) | `19.346 → 17.302 ms` (**1.12×**) | `18.079 → 16.530 ms` (**1.09×**) | `0.00e+00` |
+
+### Eager PyTorch vs `torch.compile` (Inductor) vs `spd-ops` (`float32`, NVIDIA L4 & CPU)
+
+| Op (`32×64`) | Backend | Eager PyTorch | `torch.compile` | `spd-ops` (zero compile) | `spd-ops` vs Eager | `spd-ops` vs `compile` |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `loewner_log` | NVIDIA L4 | `0.396 ms` | `0.061 ms` | `0.050 ms` | **7.85×** | **1.21×** |
+| `loewner_power` | NVIDIA L4 | `0.770 ms` | `0.074 ms` | `0.052 ms` | **14.82×** | **1.42×** |
+| `log_map_airm` (fwd+bwd) | NVIDIA L4 | `2.977 ms` | `2.070 ms` | `2.534 ms` | **1.17×** | `0.82×` |
+| `log_map_airm` (fwd+bwd) | CPU (8 thr) | `6.799 ms` | `5.972 ms` | `5.983 ms` | **1.14×** | **1.00×** |
+
+### Backward Gradient Stability on Degenerate Spectra (`CUDA fp64`, `Q = 2I + gap·E`)
+
+Across eigenvalue gaps from `1e-1` down to exact multiplicity-4 degeneracy (`gap = 0`), both `log_map_airm` and `parallel_transport_airm` produce finite gradients matching central finite differences to `6.6e-10`–`4.8e-9` relative error.
 
 ## Colab Notebook
 
