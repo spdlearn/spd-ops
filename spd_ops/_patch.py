@@ -363,7 +363,33 @@ def _install_gevd_backward_hooks(gevd_mod: Any) -> None:
     _patch_attr(gevd_mod._GEVDParallelTransport, "backward", _fused_pt_bwd)
 
 
-def _install_small_cholesky_hooks(gevd_mod: Any) -> None:
+def _compress_broadcast_batch(P: torch.Tensor) -> Optional[torch.Tensor]:
+    """Detect zero-stride broadcast leading dimensions on ``P`` (from ``broadcast_tensors``).
+
+    When ``P`` was broadcast across >= 4 batch/token elements (e.g. shared Fréchet mean
+    ``(1, C, C)`` vs ``(B, C, C)`` in ``SPDBatchNormMeanVar`` / ``SPDRMLR``, or query
+    tokens ``(B, H, T, 1, D, D)`` vs ``(B, H, 1, S, D, D)`` in ``GyroAtt``), returns the
+    unbroadcast slice ``P_uniq`` so ``chol(P)`` and ``L^{-1}`` are computed once and
+    applied via batched GEMM instead of ``B`` redundant Choleskys + triangular solves.
+    """
+    if P.ndim < 3 or P.shape[-1] == 0:
+        return None
+    strides = P.stride()
+    ratio = 1
+    slc: List[slice] = []
+    for d in range(P.ndim - 2):
+        if P.shape[d] > 1 and strides[d] == 0:
+            ratio *= P.shape[d]
+            slc.append(slice(0, 1))
+        else:
+            slc.append(slice(None))
+    if ratio < 4:
+        return None
+    slc.extend((slice(None), slice(None)))
+    return P[tuple(slc)]
+
+
+def _install_small_cholesky_hooks(gevd_mod: Any, *, broadcast_gevd: bool = True) -> None:
     from spd_learn.functional.numerical import get_epsilon
 
     orig_gevd = gevd_mod._gevd
@@ -376,6 +402,38 @@ def _install_small_cholesky_hooks(gevd_mod: Any) -> None:
         precond: bool = False,
         compute_B: bool = True,
     ):
+        P_uniq = _compress_broadcast_batch(P) if broadcast_gevd else None
+        if P_uniq is not None:
+            n = P_uniq.shape[-1]
+            P_u_sym = ensure_sym(P_uniq)
+            Q_sym = ensure_sym(Q)
+            d = d_inv = None
+            if precond:
+                diag_floor = get_epsilon(P_u_sym.dtype, "eigval_sqrt")
+                d_inv = P_u_sym.diagonal(dim1=-2, dim2=-1).clamp_min(diag_floor).sqrt()
+                d = d_inv.reciprocal()
+                scale = d.unsqueeze(-1) * d.unsqueeze(-2)
+                P_u_work = P_u_sym * scale
+                Q_work = Q_sym * scale
+            else:
+                P_u_work, Q_work = P_u_sym, Q_sym
+
+            L_u = torch.linalg.cholesky(P_u_work)
+            eye = torch.eye(n, dtype=L_u.dtype, device=L_u.device).expand_as(L_u)
+            Linv_u = torch.linalg.solve_triangular(L_u, eye, upper=False)
+            C = ensure_sym(Linv_u @ Q_work @ Linv_u.mT)
+            lam, U = torch.linalg.eigh(C)
+            A = (L_u @ U).mT
+            if d_inv is not None:
+                A = A * d_inv.unsqueeze(-2)
+
+            B = None
+            if compute_B:
+                B = Linv_u.mT @ U
+                if d is not None:
+                    B = d.unsqueeze(-1) * B
+            return lam, A, B
+
         if not can_use_small_cpu_gevd(P):
             return orig_gevd(P, Q, precond=precond, compute_B=compute_B)
 
@@ -406,6 +464,26 @@ def _install_small_cholesky_hooks(gevd_mod: Any) -> None:
     def _fast_gevd_eigvals(
         P: torch.Tensor, Q: torch.Tensor, *, precond: bool = False
     ) -> torch.Tensor:
+        P_uniq = _compress_broadcast_batch(P) if broadcast_gevd else None
+        if P_uniq is not None:
+            n = P_uniq.shape[-1]
+            P_u_sym = ensure_sym(P_uniq)
+            Q_sym = ensure_sym(Q)
+            if precond:
+                diag_floor = get_epsilon(P_u_sym.dtype, "eigval_sqrt")
+                d = P_u_sym.diagonal(dim1=-2, dim2=-1).clamp_min(diag_floor).rsqrt()
+                scale = d.unsqueeze(-1) * d.unsqueeze(-2)
+                P_u_work = P_u_sym * scale
+                Q_work = Q_sym * scale
+            else:
+                P_u_work, Q_work = P_u_sym, Q_sym
+
+            L_u = torch.linalg.cholesky(P_u_work)
+            eye = torch.eye(n, dtype=L_u.dtype, device=L_u.device).expand_as(L_u)
+            Linv_u = torch.linalg.solve_triangular(L_u, eye, upper=False)
+            C = ensure_sym(Linv_u @ Q_work @ Linv_u.mT)
+            return torch.linalg.eigvalsh(C)
+
         if not can_use_small_cpu_gevd(P):
             return orig_gevd_eigvals(P, Q, precond=precond)
 
@@ -432,6 +510,7 @@ def enable(
     fused_evd_backward: bool = True,
     fused_gevd_backward: bool = True,
     small_cholesky: bool = True,
+    broadcast_gevd: bool = True,
     sym_ops: bool = True,
     verbose: bool = False,
 ) -> Callable[[], None]:
@@ -476,9 +555,12 @@ def enable(
             _install_gevd_backward_hooks(sl_gevd)
             _ACTIVE_HOOKS.append("fused_gevd_backward")
 
-        if small_cholesky:
-            _install_small_cholesky_hooks(sl_gevd)
-            _ACTIVE_HOOKS.append("small_cholesky")
+        if small_cholesky or broadcast_gevd:
+            _install_small_cholesky_hooks(sl_gevd, broadcast_gevd=broadcast_gevd)
+            if small_cholesky:
+                _ACTIVE_HOOKS.append("small_cholesky")
+            if broadcast_gevd:
+                _ACTIVE_HOOKS.append("broadcast_gevd")
 
         if sym_ops:
             _patch_all_spd_learn_refs(_ORIG_ENSURE_SYM, ensure_sym, "ensure_sym")
@@ -492,6 +574,7 @@ def enable(
             fused_evd_backward=fused_evd_backward,
             fused_gevd_backward=fused_gevd_backward,
             small_cholesky=small_cholesky,
+            broadcast_gevd=broadcast_gevd,
             sym_ops=sym_ops,
             verbose=verbose,
         )

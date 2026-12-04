@@ -1,6 +1,11 @@
 # Copyright (c) 2026 SPD Learn Developers
 # SPDX-License-Identifier: BSD-3-Clause
-"""Device-dispatched fused kernels (CPU C++ / Apple MPS Metal / CUDA Triton / PyTorch fallback)."""
+"""Device-dispatched fused kernels (CPU C++ / Apple MPS Metal / CUDA Triton / PyTorch fallback).
+
+Includes ``torch.library.custom_op`` registrations (PyTorch >= 2.4) so ``torch.compile``
+retains fused zero-materialization kernels without graph breaks, plus fused
+``clamped_log_eig`` and ``O(T + S)`` pairwise SPD attention distance operators.
+"""
 
 from __future__ import annotations
 
@@ -45,6 +50,7 @@ from .triton_kernels import (
 )
 
 _NATIVE_DTYPES = (torch.float32, torch.float64)
+_CUSTOM_OP_AVAILABLE = hasattr(torch, "library") and hasattr(torch.library, "custom_op")
 
 
 def _unpack_threshold(
@@ -54,10 +60,22 @@ def _unpack_threshold(
     if threshold is None:
         return True, False, 0.0
     if isinstance(threshold, torch.Tensor):
-        if threshold.numel() != 1 or device_type != "cpu":
+        if threshold.numel() != 1 or device_type != "cpu" or torch.compiler.is_compiling():
             return False, True, 0.0
         return True, True, float(threshold.item())
     return True, True, float(threshold)
+
+
+def _has_native_backend(t: torch.Tensor) -> bool:
+    """True when ``t`` has a native C++ / Metal / Triton kernel (ignoring compile state)."""
+    dt = t.device.type
+    if dt == "cpu":
+        return t.dtype in _NATIVE_DTYPES and get_cpu_ext() is not None
+    if dt == "mps":
+        return MPS_SHADER_AVAILABLE and t.dtype == torch.float32
+    if dt == "cuda":
+        return TRITON_AVAILABLE and t.dtype in _NATIVE_DTYPES
+    return False
 
 
 def _can_run_cpu(t: torch.Tensor) -> bool:
@@ -116,6 +134,287 @@ def _pytorch_loewner_fallback(
         assert exponent is not None
         return fn(s, exponent, threshold=threshold)
     return fn(s, threshold=threshold)
+
+
+# ---------------------------------------------------------------------------
+# Direct native kernel runners (used both eagerly and inside custom_op)
+# ---------------------------------------------------------------------------
+
+
+def _run_loewner_hadamard_native(
+    s_w: torch.Tensor,
+    G_w: torch.Tensor,
+    op: int,
+    exp_t: Optional[torch.Tensor],
+    has_sc: bool,
+    sc_val: float,
+    has_thresh: bool,
+    thresh_val: float,
+) -> torch.Tensor:
+    sc_exp = sc_val if has_sc else None
+    dt = s_w.device.type
+    if dt == "cpu":
+        ext = get_cpu_ext()
+        assert ext is not None
+        p_cpu = (
+            torch.tensor([sc_val], dtype=s_w.dtype)
+            if has_sc
+            else (exp_t if exp_t is not None else torch.empty(0, dtype=s_w.dtype))
+        )
+        return ext.loewner_hadamard_cpu(s_w, G_w, op, p_cpu, has_thresh, thresh_val)
+    if dt == "mps":
+        return loewner_hadamard_mps(
+            s_w, G_w, op, exp_t, has_thresh, thresh_val, scalar_exp=sc_exp
+        )
+    return loewner_hadamard_triton(
+        s_w, G_w, op, exp_t, has_thresh, thresh_val, scalar_exp=sc_exp
+    )
+
+
+def _run_phi_hadamard_native(
+    lam_w: torch.Tensor,
+    f_lam_w: torch.Tensor,
+    J_w: torch.Tensor,
+    op: int,
+    exp_t: Optional[torch.Tensor],
+    has_sc: bool,
+    sc_val: float,
+    has_thresh: bool,
+    thresh_val: float,
+    need_Q: bool,
+    need_P: bool,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    sc_exp = sc_val if has_sc else None
+    dt = lam_w.device.type
+    if dt == "cpu":
+        ext = get_cpu_ext()
+        assert ext is not None
+        p_cpu = (
+            torch.tensor([sc_val], dtype=lam_w.dtype)
+            if has_sc
+            else (exp_t if exp_t is not None else torch.empty(0, dtype=lam_w.dtype))
+        )
+        KJ, ZJ = ext.loewner_phi_hadamard_cpu(
+            lam_w, f_lam_w, J_w, op, p_cpu, has_thresh, thresh_val, need_Q, need_P
+        )
+    elif dt == "mps":
+        KJ_o, ZJ_o = loewner_phi_hadamard_mps(
+            lam_w, f_lam_w, J_w, op, exp_t, has_thresh, thresh_val, need_Q, need_P,
+            scalar_exp=sc_exp,
+        )
+        KJ = KJ_o if KJ_o is not None else torch.empty(0, dtype=J_w.dtype, device=J_w.device)
+        ZJ = ZJ_o if ZJ_o is not None else torch.empty(0, dtype=J_w.dtype, device=J_w.device)
+    else:
+        KJ_o, ZJ_o = loewner_phi_hadamard_triton(
+            lam_w, f_lam_w, J_w, op, exp_t, has_thresh, thresh_val, need_Q, need_P,
+            scalar_exp=sc_exp,
+        )
+        KJ = KJ_o if KJ_o is not None else torch.empty(0, dtype=J_w.dtype, device=J_w.device)
+        ZJ = ZJ_o if ZJ_o is not None else torch.empty(0, dtype=J_w.dtype, device=J_w.device)
+    return KJ, ZJ
+
+
+def _run_psi_hadamard_native(
+    lam_w: torch.Tensor,
+    f_lam_w: torch.Tensor,
+    J_w: torch.Tensor,
+    op: int,
+    exp_t: Optional[torch.Tensor],
+    has_sc: bool,
+    sc_val: float,
+    has_thresh: bool,
+    thresh_val: float,
+    need_Q: bool,
+    need_P: bool,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    sc_exp = sc_val if has_sc else None
+    dt = lam_w.device.type
+    if dt == "cpu":
+        ext = get_cpu_ext()
+        assert ext is not None
+        p_cpu = (
+            torch.tensor([sc_val], dtype=lam_w.dtype)
+            if has_sc
+            else (exp_t if exp_t is not None else torch.empty(0, dtype=lam_w.dtype))
+        )
+        H, W = ext.loewner_psi_hadamard_cpu(
+            lam_w, f_lam_w, J_w, op, p_cpu, has_thresh, thresh_val, need_Q, need_P
+        )
+    elif dt == "mps":
+        H_o, W_o = loewner_psi_hadamard_mps(
+            lam_w, f_lam_w, J_w, op, exp_t, has_thresh, thresh_val, need_Q, need_P,
+            scalar_exp=sc_exp,
+        )
+        H = H_o if H_o is not None else torch.empty(0, dtype=J_w.dtype, device=J_w.device)
+        W = W_o if W_o is not None else torch.empty(0, dtype=J_w.dtype, device=J_w.device)
+    else:
+        H_o, W_o = loewner_psi_hadamard_triton(
+            lam_w, f_lam_w, J_w, op, exp_t, has_thresh, thresh_val, need_Q, need_P,
+            scalar_exp=sc_exp,
+        )
+        H = H_o if H_o is not None else torch.empty(0, dtype=J_w.dtype, device=J_w.device)
+        W = W_o if W_o is not None else torch.empty(0, dtype=J_w.dtype, device=J_w.device)
+    return H, W
+
+
+def _run_sym_to_upper_native(X: torch.Tensor, preserve_norm: bool, upper: bool) -> torch.Tensor:
+    dt = X.device.type
+    if dt == "cpu":
+        ext = get_cpu_ext()
+        assert ext is not None
+        return ext.sym_to_upper_cpu(X, preserve_norm, upper)
+    if dt == "mps":
+        return sym_to_upper_mps(X, preserve_norm, upper)
+    return sym_to_upper_triton(X, preserve_norm, upper)
+
+
+def _run_sym_to_upper_bwd_native(
+    grad_out: torch.Tensor, n: int, preserve_norm: bool, upper: bool
+) -> torch.Tensor:
+    dt = grad_out.device.type
+    if dt == "cpu":
+        ext = get_cpu_ext()
+        assert ext is not None
+        return ext.sym_to_upper_bwd_cpu(grad_out, n, preserve_norm, upper)
+    if dt == "mps":
+        return sym_to_upper_bwd_mps(grad_out, n, preserve_norm, upper)
+    return sym_to_upper_bwd_triton(grad_out, n, preserve_norm, upper)
+
+
+def _run_vec_to_sym_native(
+    v: torch.Tensor, n: int, preserve_norm: bool, upper: bool
+) -> torch.Tensor:
+    dt = v.device.type
+    if dt == "cpu":
+        ext = get_cpu_ext()
+        assert ext is not None
+        return ext.vec_to_sym_cpu(v, n, preserve_norm, upper)
+    if dt == "mps":
+        return vec_to_sym_mps(v, n, preserve_norm, upper)
+    return vec_to_sym_triton(v, n, preserve_norm, upper)
+
+
+def _run_vec_to_sym_bwd_native(
+    grad_X: torch.Tensor, preserve_norm: bool, upper: bool
+) -> torch.Tensor:
+    dt = grad_X.device.type
+    if dt == "cpu":
+        ext = get_cpu_ext()
+        assert ext is not None
+        return ext.vec_to_sym_bwd_cpu(grad_X, preserve_norm, upper)
+    if dt == "mps":
+        return vec_to_sym_bwd_mps(grad_X, preserve_norm, upper)
+    return vec_to_sym_bwd_triton(grad_X, preserve_norm, upper)
+
+
+if _CUSTOM_OP_AVAILABLE:
+
+    @torch.library.custom_op("spd_ops::loewner_hadamard", mutates_args=())
+    def _co_loewner_hadamard(
+        s_w: torch.Tensor,
+        G_w: torch.Tensor,
+        op: int,
+        exp_t: torch.Tensor | None,
+        has_sc: bool,
+        sc_val: float,
+        has_thresh: bool,
+        thresh_val: float,
+    ) -> torch.Tensor:
+        return _run_loewner_hadamard_native(
+            s_w, G_w, op, exp_t, has_sc, sc_val, has_thresh, thresh_val
+        )
+
+    @_co_loewner_hadamard.register_fake
+    def _(s_w, G_w, op, exp_t, has_sc, sc_val, has_thresh, thresh_val):
+        return torch.empty_like(G_w)
+
+    @torch.library.custom_op("spd_ops::loewner_phi_hadamard", mutates_args=())
+    def _co_phi_hadamard(
+        lam_w: torch.Tensor,
+        f_lam_w: torch.Tensor,
+        J_w: torch.Tensor,
+        op: int,
+        exp_t: torch.Tensor | None,
+        has_sc: bool,
+        sc_val: float,
+        has_thresh: bool,
+        thresh_val: float,
+        need_Q: bool,
+        need_P: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return _run_phi_hadamard_native(
+            lam_w, f_lam_w, J_w, op, exp_t, has_sc, sc_val, has_thresh, thresh_val, need_Q, need_P
+        )
+
+    @_co_phi_hadamard.register_fake
+    def _(lam_w, f_lam_w, J_w, op, exp_t, has_sc, sc_val, has_thresh, thresh_val, need_Q, need_P):
+        kj = torch.empty_like(J_w) if need_Q else J_w.new_empty((0,))
+        zj = torch.empty_like(J_w) if need_P else J_w.new_empty((0,))
+        return kj, zj
+
+    @torch.library.custom_op("spd_ops::loewner_psi_hadamard", mutates_args=())
+    def _co_psi_hadamard(
+        lam_w: torch.Tensor,
+        f_lam_w: torch.Tensor,
+        J_w: torch.Tensor,
+        op: int,
+        exp_t: torch.Tensor | None,
+        has_sc: bool,
+        sc_val: float,
+        has_thresh: bool,
+        thresh_val: float,
+        need_Q: bool,
+        need_P: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return _run_psi_hadamard_native(
+            lam_w, f_lam_w, J_w, op, exp_t, has_sc, sc_val, has_thresh, thresh_val, need_Q, need_P
+        )
+
+    @_co_psi_hadamard.register_fake
+    def _(lam_w, f_lam_w, J_w, op, exp_t, has_sc, sc_val, has_thresh, thresh_val, need_Q, need_P):
+        h = torch.empty_like(J_w) if need_Q else J_w.new_empty((0,))
+        w = torch.empty_like(J_w) if need_P else J_w.new_empty((0,))
+        return h, w
+
+    @torch.library.custom_op("spd_ops::sym_to_upper", mutates_args=())
+    def _co_sym_to_upper(X: torch.Tensor, preserve_norm: bool, upper: bool) -> torch.Tensor:
+        return _run_sym_to_upper_native(X, preserve_norm, upper)
+
+    @_co_sym_to_upper.register_fake
+    def _(X, preserve_norm, upper):
+        n = X.shape[-1]
+        m = n * (n + 1) // 2
+        return X.new_empty((*X.shape[:-2], m))
+
+    @torch.library.custom_op("spd_ops::sym_to_upper_bwd", mutates_args=())
+    def _co_sym_to_upper_bwd(
+        grad_out: torch.Tensor, n: int, preserve_norm: bool, upper: bool
+    ) -> torch.Tensor:
+        return _run_sym_to_upper_bwd_native(grad_out, n, preserve_norm, upper)
+
+    @_co_sym_to_upper_bwd.register_fake
+    def _(grad_out, n, preserve_norm, upper):
+        return grad_out.new_empty((*grad_out.shape[:-1], n, n))
+
+    @torch.library.custom_op("spd_ops::vec_to_sym", mutates_args=())
+    def _co_vec_to_sym(v: torch.Tensor, n: int, preserve_norm: bool, upper: bool) -> torch.Tensor:
+        return _run_vec_to_sym_native(v, n, preserve_norm, upper)
+
+    @_co_vec_to_sym.register_fake
+    def _(v, n, preserve_norm, upper):
+        return v.new_empty((*v.shape[:-1], n, n))
+
+    @torch.library.custom_op("spd_ops::vec_to_sym_bwd", mutates_args=())
+    def _co_vec_to_sym_bwd(
+        grad_X: torch.Tensor, preserve_norm: bool, upper: bool
+    ) -> torch.Tensor:
+        return _run_vec_to_sym_bwd_native(grad_X, preserve_norm, upper)
+
+    @_co_vec_to_sym_bwd.register_fake
+    def _(grad_X, preserve_norm, upper):
+        n = grad_X.shape[-1]
+        m = n * (n + 1) // 2
+        return grad_X.new_empty((*grad_X.shape[:-2], m))
 
 
 # ---------------------------------------------------------------------------
@@ -233,7 +532,7 @@ def loewner_hadamard(
 ) -> torch.Tensor:
     """Fused EVD ``K * G`` without materializing Loewner matrix ``K``."""
     ok_thresh, has_thresh, thresh_val = _unpack_threshold(threshold, s.device.type)
-    if ok_thresh and s.dtype == G.dtype:
+    if ok_thresh and s.dtype == G.dtype and _has_native_backend(s):
         if op == OP_POWER:
             assert exponent is not None
             s_w, exp_t, sc_exp = _prep_power_args(s, exponent)
@@ -241,22 +540,16 @@ def loewner_hadamard(
         else:
             s_w, G_w, exp_t, sc_exp = s, G, None, None
 
-        if _can_run_cpu(s_w):
-            ext = get_cpu_ext()
-            assert ext is not None
-            p_cpu = (
-                torch.tensor([sc_exp], dtype=s_w.dtype)
-                if sc_exp is not None
-                else (exp_t if exp_t is not None else torch.empty(0, dtype=s_w.dtype))
+        has_sc = sc_exp is not None
+        sc_val = float(sc_exp) if sc_exp is not None else 0.0
+
+        if not torch.compiler.is_compiling():
+            return _run_loewner_hadamard_native(
+                s_w, G_w, op, exp_t, has_sc, sc_val, has_thresh, thresh_val
             )
-            return ext.loewner_hadamard_cpu(s_w, G_w, op, p_cpu, has_thresh, thresh_val)
-        if _can_run_mps(s_w):
-            return loewner_hadamard_mps(
-                s_w, G_w, op, exp_t, has_thresh, thresh_val, scalar_exp=sc_exp
-            )
-        if _can_run_triton(s_w):
-            return loewner_hadamard_triton(
-                s_w, G_w, op, exp_t, has_thresh, thresh_val, scalar_exp=sc_exp
+        if _CUSTOM_OP_AVAILABLE:
+            return _co_loewner_hadamard(
+                s_w, G_w, op, exp_t, has_sc, sc_val, has_thresh, thresh_val
             )
 
     return _pytorch_loewner_fallback(op, s, exponent=exponent, threshold=threshold) * G
@@ -307,7 +600,7 @@ def loewner_phi_hadamard(
         return None, None
 
     ok_thresh, has_thresh, thresh_val = _unpack_threshold(threshold, lam.device.type)
-    if ok_thresh and lam.dtype == J.dtype == f_lam.dtype:
+    if ok_thresh and lam.dtype == J.dtype == f_lam.dtype and _has_native_backend(lam):
         if op == OP_POWER:
             assert exponent is not None
             lam_w, exp_t, sc_exp = _prep_power_args(lam, exponent)
@@ -319,28 +612,19 @@ def loewner_phi_hadamard(
         else:
             lam_w, f_lam_w, J_w, exp_t, sc_exp = lam, f_lam, J, None, None
 
-        if _can_run_cpu(lam_w):
-            ext = get_cpu_ext()
-            assert ext is not None
-            p_cpu = (
-                torch.tensor([sc_exp], dtype=lam_w.dtype)
-                if sc_exp is not None
-                else (exp_t if exp_t is not None else torch.empty(0, dtype=lam_w.dtype))
-            )
-            KJ, ZJ = ext.loewner_phi_hadamard_cpu(
-                lam_w, f_lam_w, J_w, op, p_cpu, has_thresh, thresh_val, need_Q, need_P
+        has_sc = sc_exp is not None
+        sc_val = float(sc_exp) if sc_exp is not None else 0.0
+
+        if not torch.compiler.is_compiling():
+            KJ, ZJ = _run_phi_hadamard_native(
+                lam_w, f_lam_w, J_w, op, exp_t, has_sc, sc_val, has_thresh, thresh_val, need_Q, need_P
             )
             return (KJ if need_Q else None), (ZJ if need_P else None)
-        if _can_run_mps(lam_w):
-            return loewner_phi_hadamard_mps(
-                lam_w, f_lam_w, J_w, op, exp_t, has_thresh, thresh_val, need_Q, need_P,
-                scalar_exp=sc_exp,
+        if _CUSTOM_OP_AVAILABLE:
+            KJ, ZJ = _co_phi_hadamard(
+                lam_w, f_lam_w, J_w, op, exp_t, has_sc, sc_val, has_thresh, thresh_val, need_Q, need_P
             )
-        if _can_run_triton(lam_w):
-            return loewner_phi_hadamard_triton(
-                lam_w, f_lam_w, J_w, op, exp_t, has_thresh, thresh_val, need_Q, need_P,
-                scalar_exp=sc_exp,
-            )
+            return (KJ if need_Q else None), (ZJ if need_P else None)
 
     K = _pytorch_loewner_fallback(op, lam, exponent=exponent, threshold=threshold)
     KJ = K * J if need_Q else None
@@ -378,7 +662,7 @@ def loewner_psi_hadamard(
         return None, None
 
     ok_thresh, has_thresh, thresh_val = _unpack_threshold(threshold, lam.device.type)
-    if ok_thresh and lam.dtype == J.dtype == f_lam.dtype:
+    if ok_thresh and lam.dtype == J.dtype == f_lam.dtype and _has_native_backend(lam):
         if op == OP_POWER:
             assert exponent is not None
             lam_w, exp_t, sc_exp = _prep_power_args(lam, exponent)
@@ -390,28 +674,19 @@ def loewner_psi_hadamard(
         else:
             lam_w, f_lam_w, J_w, exp_t, sc_exp = lam, f_lam, J, None, None
 
-        if _can_run_cpu(lam_w):
-            ext = get_cpu_ext()
-            assert ext is not None
-            p_cpu = (
-                torch.tensor([sc_exp], dtype=lam_w.dtype)
-                if sc_exp is not None
-                else (exp_t if exp_t is not None else torch.empty(0, dtype=lam_w.dtype))
-            )
-            H, W = ext.loewner_psi_hadamard_cpu(
-                lam_w, f_lam_w, J_w, op, p_cpu, has_thresh, thresh_val, need_Q, need_P
+        has_sc = sc_exp is not None
+        sc_val = float(sc_exp) if sc_exp is not None else 0.0
+
+        if not torch.compiler.is_compiling():
+            H, W = _run_psi_hadamard_native(
+                lam_w, f_lam_w, J_w, op, exp_t, has_sc, sc_val, has_thresh, thresh_val, need_Q, need_P
             )
             return (H if need_Q else None), (W if need_P else None)
-        if _can_run_mps(lam_w):
-            return loewner_psi_hadamard_mps(
-                lam_w, f_lam_w, J_w, op, exp_t, has_thresh, thresh_val, need_Q, need_P,
-                scalar_exp=sc_exp,
+        if _CUSTOM_OP_AVAILABLE:
+            H, W = _co_psi_hadamard(
+                lam_w, f_lam_w, J_w, op, exp_t, has_sc, sc_val, has_thresh, thresh_val, need_Q, need_P
             )
-        if _can_run_triton(lam_w):
-            return loewner_psi_hadamard_triton(
-                lam_w, f_lam_w, J_w, op, exp_t, has_thresh, thresh_val, need_Q, need_P,
-                scalar_exp=sc_exp,
-            )
+            return (H if need_Q else None), (W if need_P else None)
 
     K = _pytorch_loewner_fallback(op, lam, exponent=exponent, threshold=threshold)
     H = K * (0.5 * (J + J.mT))
@@ -435,7 +710,7 @@ def _ensure_sym_raw(X: torch.Tensor) -> torch.Tensor:
         return ext.ensure_sym_cpu(X)
     if _can_run_mps(X):
         return ensure_sym_mps(X)
-    # On CUDA, PyTorch's C++ ATen `(X + X.mT) / 2` has lower launch overhead than Triton.
+    # On CUDA / compiled graphs, ATen `(X + X.mT) / 2` fuses cleanly.
     return (X + X.mT) / 2
 
 
@@ -459,29 +734,21 @@ def ensure_sym(matrix: torch.Tensor) -> torch.Tensor:
 
 
 def _sym_to_upper_raw(X: torch.Tensor, preserve_norm: bool, upper: bool) -> torch.Tensor:
-    if _can_run_cpu(X):
-        ext = get_cpu_ext()
-        assert ext is not None
-        return ext.sym_to_upper_cpu(X, preserve_norm, upper)
-    if _can_run_mps(X):
-        return sym_to_upper_mps(X, preserve_norm, upper)
-    if _can_run_triton(X):
-        return sym_to_upper_triton(X, preserve_norm, upper)
+    if not torch.compiler.is_compiling():
+        return _run_sym_to_upper_native(X, preserve_norm, upper)
+    if _CUSTOM_OP_AVAILABLE:
+        return _co_sym_to_upper(X, preserve_norm, upper)
     raise RuntimeError("No native backend available")
 
 
 def _sym_to_upper_bwd_raw(
     grad_out: torch.Tensor, n: int, preserve_norm: bool, upper: bool
 ) -> torch.Tensor:
-    if _can_run_cpu(grad_out):
-        ext = get_cpu_ext()
-        assert ext is not None
-        return ext.sym_to_upper_bwd_cpu(grad_out, n, preserve_norm, upper)
-    if _can_run_mps(grad_out):
-        return sym_to_upper_bwd_mps(grad_out, n, preserve_norm, upper)
-    if _can_run_triton(grad_out):
-        return sym_to_upper_bwd_triton(grad_out, n, preserve_norm, upper)
-    # Fallback in case backward tensor has a different dtype
+    if _has_native_backend(grad_out):
+        if not torch.compiler.is_compiling():
+            return _run_sym_to_upper_bwd_native(grad_out, n, preserve_norm, upper)
+        if _CUSTOM_OP_AVAILABLE:
+            return _co_sym_to_upper_bwd(grad_out, n, preserve_norm, upper)
     ixs = (
         torch.triu_indices(n, n, device=grad_out.device)
         if upper
@@ -519,10 +786,10 @@ class _SymToUpperFn(Function):
 def sym_to_upper(
     X: torch.Tensor, preserve_norm: bool = True, upper: bool = True
 ) -> torch.Tensor:
-    """Zero-index-allocation ``sym_to_upper`` on CPU / MPS / CUDA."""
+    """Zero-index-allocation ``sym_to_upper`` on CPU / MPS / CUDA (eager + ``torch.compile``)."""
     assert X.ndim >= 2
     assert X.shape[-1] == X.shape[-2]
-    if _can_run_cpu(X) or _can_run_mps(X) or _can_run_triton(X):
+    if _has_native_backend(X) and (not torch.compiler.is_compiling() or _CUSTOM_OP_AVAILABLE):
         if torch.is_grad_enabled() and X.requires_grad:
             return _SymToUpperFn.apply(X, preserve_norm, upper)
         return _sym_to_upper_raw(X, preserve_norm, upper)
@@ -534,28 +801,21 @@ def sym_to_upper(
 def _vec_to_sym_raw(
     v: torch.Tensor, n: int, preserve_norm: bool, upper: bool
 ) -> torch.Tensor:
-    if _can_run_cpu(v):
-        ext = get_cpu_ext()
-        assert ext is not None
-        return ext.vec_to_sym_cpu(v, n, preserve_norm, upper)
-    if _can_run_mps(v):
-        return vec_to_sym_mps(v, n, preserve_norm, upper)
-    if _can_run_triton(v):
-        return vec_to_sym_triton(v, n, preserve_norm, upper)
+    if not torch.compiler.is_compiling():
+        return _run_vec_to_sym_native(v, n, preserve_norm, upper)
+    if _CUSTOM_OP_AVAILABLE:
+        return _co_vec_to_sym(v, n, preserve_norm, upper)
     raise RuntimeError("No native backend available")
 
 
 def _vec_to_sym_bwd_raw(
     grad_X: torch.Tensor, preserve_norm: bool, upper: bool
 ) -> torch.Tensor:
-    if _can_run_cpu(grad_X):
-        ext = get_cpu_ext()
-        assert ext is not None
-        return ext.vec_to_sym_bwd_cpu(grad_X, preserve_norm, upper)
-    if _can_run_mps(grad_X):
-        return vec_to_sym_bwd_mps(grad_X, preserve_norm, upper)
-    if _can_run_triton(grad_X):
-        return vec_to_sym_bwd_triton(grad_X, preserve_norm, upper)
+    if _has_native_backend(grad_X):
+        if not torch.compiler.is_compiling():
+            return _run_vec_to_sym_bwd_native(grad_X, preserve_norm, upper)
+        if _CUSTOM_OP_AVAILABLE:
+            return _co_vec_to_sym_bwd(grad_X, preserve_norm, upper)
     n = grad_X.shape[-1]
     ixs = (
         torch.triu_indices(n, n, device=grad_X.device)
@@ -591,11 +851,11 @@ class _VecToSymFn(Function):
 def vec_to_sym(
     x_vec: torch.Tensor, preserve_norm: bool = True, upper: bool = True
 ) -> torch.Tensor:
-    """Zero-index-allocation ``vec_to_sym`` on CPU / MPS / CUDA."""
+    """Zero-index-allocation ``vec_to_sym`` on CPU / MPS / CUDA (eager + ``torch.compile``)."""
     ndim_f = (sqrt(1 + 8 * x_vec.shape[-1]) - 1) / 2
     assert ndim_f == int(ndim_f)
     n = int(ndim_f)
-    if _can_run_cpu(x_vec) or _can_run_mps(x_vec) or _can_run_triton(x_vec):
+    if _has_native_backend(x_vec) and (not torch.compiler.is_compiling() or _CUSTOM_OP_AVAILABLE):
         if torch.is_grad_enabled() and x_vec.requires_grad:
             return _VecToSymFn.apply(x_vec, n, preserve_norm, upper)
         return _vec_to_sym_raw(x_vec, n, preserve_norm, upper)
@@ -610,14 +870,14 @@ def vec_to_sym(
 
 
 def can_use_small_cpu_gevd(P: torch.Tensor) -> bool:
-    """True when unblocked C++ Cholesky+congruence beats multi-threaded LAPACK dispatch."""
+    """True when stack-buffered unblocked C++ Cholesky+congruence beats LAPACK dispatch."""
     if not _can_run_cpu(P):
         return False
     n = P.shape[-1]
     if n == 0 or n > 32:
         return False
     batch = P.numel() // (n * n)
-    return batch <= 4
+    return batch <= 16
 
 
 def small_gevd_reduce(
@@ -636,12 +896,127 @@ def small_solve_lt(L: torch.Tensor, U: torch.Tensor) -> torch.Tensor:
     return ext.small_solve_lt_cpu(L, U)
 
 
+# ---------------------------------------------------------------------------
+# 5. Fused clamped spectral chains (ReEig + LogEig) & O(T) Pairwise Attention
+# ---------------------------------------------------------------------------
+
+
+class _ClampedLogMatrixFn(Function):
+    @staticmethod
+    def forward(ctx, X: torch.Tensor, thresh: float) -> torch.Tensor:
+        X_sym = ensure_sym(X)
+        s, U = torch.linalg.eigh(X_sym)
+        s_clamped = s.clamp(min=thresh)
+        log_s = s_clamped.log()
+        ctx.save_for_backward(s, U)
+        ctx.thresh = thresh
+        return ensure_sym((U * log_s.unsqueeze(-2)) @ U.mT)
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        s, U = ctx.saved_tensors
+        G = U.mT @ ensure_sym(grad_output.to(U.dtype)) @ U
+        LG = loewner_hadamard(s, G, OP_LOG, threshold=ctx.thresh)
+        return ensure_sym(U @ LG @ U.mT), None
+
+
+def clamped_log_eig(
+    X: torch.Tensor,
+    threshold: Optional[float] = None,
+    *,
+    vectorize: bool = False,
+    preserve_norm: bool = True,
+    upper: bool = True,
+) -> torch.Tensor:
+    """Single-EVD fused ``ReEig + matrix_log`` (+ optional ``sym_to_upper`` vectorization).
+
+    Replaces the 2-EVD ``matrix_log(clamp_eigvals(X, eps))`` chain in MetaFormer and
+    SPD attention blocks with a single eigendecomposition and fused ``loewner_hadamard``
+    backward pass.
+    """
+    from spd_learn.functional.numerical import get_epsilon
+
+    eps_log = float(get_epsilon(X.dtype, "eigval_log"))
+    eff_thresh = eps_log if threshold is None else max(float(threshold), eps_log)
+    Y = _ClampedLogMatrixFn.apply(X, eff_thresh)
+    if vectorize:
+        return sym_to_upper(Y, preserve_norm=preserve_norm, upper=upper)
+    return Y
+
+
+def pairwise_airm_distance(
+    P: torch.Tensor,
+    Q: torch.Tensor,
+    *,
+    squared: bool = False,
+    eps: Optional[float] = None,
+) -> torch.Tensor:
+    """``O(T)`` pre-factored pairwise AIRM geodesic distances for Riemannian Self-Attention.
+
+    Given query tokens ``P`` of shape ``(..., T, D, D)`` and key tokens ``Q`` of shape
+    ``(..., S, D, D)``, factors ``L_i = chol(P_i)`` and ``L_i^{-1}`` in ``O(T)`` instead
+    of broadcasting ``T * S`` Cholesky + triangular solves, then evaluates all ``(T, S)``
+    congruence eigenvalues via batched GEMM + ``eigvalsh``. Differentiable wrt ``P`` and ``Q``.
+    """
+    from spd_learn.functional.numerical import get_epsilon
+
+    P_sym = ensure_sym(P)
+    Q_sym = ensure_sym(Q)
+    n = P_sym.shape[-1]
+    L = torch.linalg.cholesky(P_sym)
+    eye = torch.eye(n, dtype=L.dtype, device=L.device).expand_as(L)
+    Linv = torch.linalg.solve_triangular(L, eye, upper=False)
+    # C_{..., i, j} = sym(Linv_{..., i} @ Q_{..., j} @ Linv_{..., i}^T)
+    Linv_i = Linv.unsqueeze(-3)
+    Q_j = Q_sym.unsqueeze(-4)
+    C = ensure_sym(Linv_i @ Q_j @ Linv_i.mT)
+    lam = torch.linalg.eigvalsh(C)
+    floor = float(get_epsilon(lam.dtype, "eigval_log")) if eps is None else float(eps)
+    d_sq = lam.clamp(min=floor).log().square().sum(dim=-1)
+    if squared:
+        return d_sq
+    return (d_sq + floor * floor).sqrt()
+
+
+def pairwise_bures_distance(
+    P: torch.Tensor,
+    Q: torch.Tensor,
+    *,
+    squared: bool = True,
+    eps: Optional[float] = None,
+) -> torch.Tensor:
+    """``O(T)`` pre-factored pairwise Bures-Wasserstein distances for ``GBWAtt`` / ``BWM`` attention.
+
+    Precomputes ``P_i^{1/2}`` and ``tr(P_i)``, ``tr(Q_j)`` in ``O(T + S)`` instead of
+    ``O(T * S)`` before evaluating the cross-fidelity trace ``tr((P_i^{1/2} Q_j P_i^{1/2})^{1/2})``.
+    """
+    from spd_learn.functional.core import matrix_sqrt
+    from spd_learn.functional.numerical import get_epsilon
+
+    P_sym = ensure_sym(P)
+    Q_sym = ensure_sym(Q)
+    floor = float(get_epsilon(P_sym.dtype, "eigval_sqrt")) if eps is None else float(eps)
+    P_half = matrix_sqrt.apply(P_sym)
+    tr_P = P_sym.diagonal(dim1=-2, dim2=-1).sum(dim=-1).unsqueeze(-1)
+    tr_Q = Q_sym.diagonal(dim1=-2, dim2=-1).sum(dim=-1).unsqueeze(-2)
+    P_half_i = P_half.unsqueeze(-3)
+    Q_j = Q_sym.unsqueeze(-4)
+    prod = ensure_sym(P_half_i @ Q_j @ P_half_i)
+    eig_prod = torch.linalg.eigvalsh(prod)
+    cross_tr = eig_prod.clamp(min=floor).sqrt().sum(dim=-1)
+    d_sq = (tr_P + tr_Q - 2.0 * cross_tr).clamp_min(0.0)
+    if squared:
+        return d_sq
+    return (d_sq + floor * floor).sqrt()
+
+
 __all__ = [
     "OP_EXP",
     "OP_INV_SQRT",
     "OP_LOG",
     "OP_POWER",
     "OP_SQRT",
+    "clamped_log_eig",
     "ensure_sym",
     "loewner_exp",
     "loewner_generic",
@@ -654,6 +1029,8 @@ __all__ = [
     "loewner_power",
     "loewner_psi_hadamard",
     "loewner_sqrt",
+    "pairwise_airm_distance",
+    "pairwise_bures_distance",
     "small_gevd_reduce",
     "small_solve_lt",
     "sym_to_upper",

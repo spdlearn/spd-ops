@@ -4,6 +4,7 @@
 
 from ._patch import disable, enable, enabled, is_enabled, status
 from .ops import (
+    clamped_log_eig,
     ensure_sym,
     loewner_exp,
     loewner_generic,
@@ -16,6 +17,8 @@ from .ops import (
     loewner_power,
     loewner_psi_hadamard,
     loewner_sqrt,
+    pairwise_airm_distance,
+    pairwise_bures_distance,
     small_gevd_reduce,
     small_solve_lt,
     sym_to_upper,
@@ -26,6 +29,7 @@ __version__ = "0.1.0"
 
 __all__ = [
     "__version__",
+    "clamped_log_eig",
     "disable",
     "enable",
     "enabled",
@@ -42,6 +46,8 @@ __all__ = [
     "loewner_power",
     "loewner_psi_hadamard",
     "loewner_sqrt",
+    "pairwise_airm_distance",
+    "pairwise_bures_distance",
     "small_gevd_reduce",
     "small_solve_lt",
     "status",

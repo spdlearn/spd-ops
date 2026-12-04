@@ -397,6 +397,117 @@ def test_torch_compile_eager_with_spd_ops_enabled():
         assert V.grad is not None and torch.isfinite(V.grad).all()
 
 
+# ---------------------------------------------------------------------------
+# 5. Issue #1 optimizations: broadcast GEVD, pairwise attention, clamped_log_eig,
+#    torch.compile custom_op, and multi-worker lock safety
+# ---------------------------------------------------------------------------
+
+
+def test_broadcast_shared_P_and_5d_attention_gevd_parity_and_gradcheck():
+    P_shared = _rand_spd(1, 5, 5, seed=50).requires_grad_(True)
+    Q_batch = _rand_spd(8, 5, 5, seed=51).requires_grad_(True)
+
+    # Exact parity vs unpatched spd_learn across precond=False and precond=True
+    for precond in (False, True):
+        spd_ops.disable()
+        p0 = P_shared.detach().clone().requires_grad_(True)
+        q0 = Q_batch.detach().clone().requires_grad_(True)
+        y_ref = sl_gevd.gevd_log_map(p0, q0, precond=precond)
+        d_ref = sl_gevd.gevd_airm_distance(p0, q0, precond=precond)
+        (y_ref.sum() + d_ref.sum()).backward()
+
+        with spd_ops.enabled():
+            p1 = P_shared.detach().clone().requires_grad_(True)
+            q1 = Q_batch.detach().clone().requires_grad_(True)
+            y_opt = sl_gevd.gevd_log_map(p1, q1, precond=precond)
+            d_opt = sl_gevd.gevd_airm_distance(p1, q1, precond=precond)
+            (y_opt.sum() + d_opt.sum()).backward()
+
+        torch.testing.assert_close(y_opt, y_ref, rtol=1e-12, atol=1e-13)
+        torch.testing.assert_close(d_opt, d_ref, rtol=1e-12, atol=1e-13)
+        torch.testing.assert_close(p1.grad, p0.grad, rtol=1e-11, atol=1e-12)
+        torch.testing.assert_close(q1.grad, q0.grad, rtol=1e-11, atol=1e-12)
+
+    # Gradcheck on ratio >= 4 shared-P (1,4,4) vs (5,4,4) and 5D pairwise (2,4,1,3,3) vs (2,1,5,3,3)
+    P_1 = _rand_spd(1, 4, 4, seed=52).requires_grad_(True)
+    Q_5 = _rand_spd(5, 4, 4, seed=53).requires_grad_(True)
+    P_tok = _rand_spd(2, 4, 1, 3, 3, seed=54).requires_grad_(True)
+    Q_tok = _rand_spd(2, 1, 5, 3, 3, seed=55).requires_grad_(True)
+    with spd_ops.enabled():
+        assert torch.autograd.gradcheck(sl_func.log_map_airm, (P_1, Q_5))
+        assert torch.autograd.gradcheck(
+            lambda p, q: sl_gevd.gevd_log_map(p, q, precond=True), (P_1, Q_5)
+        )
+        assert torch.autograd.gradcheck(sl_func.airm_distance, (P_tok, Q_tok))
+
+
+def test_pairwise_attention_distances_and_clamped_log_eig():
+    P = _rand_spd(2, 5, 4, 4, seed=60).requires_grad_(True)
+    Q = _rand_spd(2, 6, 4, 4, seed=61).requires_grad_(True)
+
+    d_airm_sq = spd_ops.pairwise_airm_distance(P, Q, squared=True)
+    d_ref_sq = sl_func.airm_distance(P.unsqueeze(-3), Q.unsqueeze(-4)).square()
+    torch.testing.assert_close(d_airm_sq, d_ref_sq, rtol=1e-11, atol=1e-12)
+    assert torch.autograd.gradcheck(
+        lambda a, b: spd_ops.pairwise_airm_distance(a, b, squared=True), (P[:, :3], Q[:, :4])
+    )
+
+    # Bures-Wasserstein pairwise check: d_BW^2(P, P) == 0 on diagonal & symmetric
+    d_bw = spd_ops.pairwise_bures_distance(P, P, squared=True)
+    diag_bw = torch.diagonal(d_bw, dim1=-2, dim2=-1)
+    torch.testing.assert_close(diag_bw, torch.zeros_like(diag_bw), atol=1e-12, rtol=0.0)
+    torch.testing.assert_close(d_bw, d_bw.mT, rtol=1e-11, atol=1e-12)
+    assert torch.autograd.gradcheck(
+        lambda a, b: spd_ops.pairwise_bures_distance(a, b, squared=False), (P[:, :3], Q[:, :3])
+    )
+
+    # Fused single-EVD clamped_log_eig matches clamp_eigvals -> matrix_log -> sym_to_upper
+    X = _rand_spd(3, 5, 5, seed=62)
+    thresh = 0.25
+    with spd_ops.enabled():
+        x1 = X.clone().requires_grad_(True)
+        x2 = X.clone().requires_grad_(True)
+        y_fused = spd_ops.clamped_log_eig(x1, threshold=thresh, vectorize=True)
+        y_chain = sl_func.sym_to_upper(
+            sl_func.matrix_log.apply(sl_func.clamp_eigvals.apply(x2, thresh))
+        )
+        torch.testing.assert_close(y_fused, y_chain, rtol=1e-12, atol=1e-13)
+        (y_fused.square().sum()).backward()
+        (y_chain.square().sum()).backward()
+        torch.testing.assert_close(x1.grad, x2.grad, rtol=1e-11, atol=1e-12)
+        assert torch.autograd.gradcheck(
+            lambda m: spd_ops.clamped_log_eig(0.5 * (m + m.mT), threshold=0.2, vectorize=True),
+            (X[:2, :4, :4].clone().requires_grad_(True),),
+        )
+
+
+def test_torch_compile_custom_ops_parity():
+    X = _rand_spd(4, 6, 6, dtype=torch.float32, seed=70)
+    P = _rand_spd(1, 6, 6, dtype=torch.float32, seed=71)
+
+    def step_fn(p, x):
+        z = sl_func.log_map_airm(p, x)
+        v = sl_func.sym_to_upper(z)
+        s = sl_func.vec_to_sym(v)
+        return sl_func.matrix_exp.apply(s).sum()
+
+    compiled_fn = torch.compile(step_fn, backend="eager")
+    with spd_ops.enabled():
+        p_e = P.clone().requires_grad_(True)
+        x_e = X.clone().requires_grad_(True)
+        out_e = step_fn(p_e, x_e)
+        out_e.backward()
+
+        p_c = P.clone().requires_grad_(True)
+        x_c = X.clone().requires_grad_(True)
+        out_c = compiled_fn(p_c, x_c)
+        out_c.backward()
+
+    torch.testing.assert_close(out_c, out_e, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(p_c.grad, p_e.grad, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(x_c.grad, x_e.grad, rtol=1e-4, atol=1e-4)
+
+
 @pytest.mark.skipif(not torch.backends.mps.is_available(), reason="MPS unavailable")
 def test_mps_metal_kernels_parity_and_gradients():
     assert spd_ops.status()["mps_metal"] is True
