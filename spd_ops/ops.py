@@ -1,6 +1,6 @@
 # Copyright (c) 2026 SPD Learn Developers
 # SPDX-License-Identifier: BSD-3-Clause
-"""Device-dispatched fused kernels (CPU C++ / Apple MPS Metal / CUDA Triton / PyTorch fallback).
+"""Device-dispatched fused kernels (CPU C++ / Apple MPS Metal / CUDA Triton / Intel Gaudi HPU).
 
 Includes ``torch.library.custom_op`` registrations (PyTorch >= 2.4) so ``torch.compile``
 retains fused zero-materialization kernels without graph breaks, plus fused
@@ -16,6 +16,20 @@ import torch
 from torch.autograd import Function
 
 from ._cpu import get_cpu_ext
+from .hpu_kernels import (
+    _no_hpu_autocast,
+    is_hpu_tensor,
+    loewner_generic_hadamard_hpu,
+    loewner_generic_hpu,
+    loewner_hadamard_hpu,
+    loewner_matrix_hpu,
+    loewner_phi_hadamard_hpu,
+    loewner_psi_hadamard_hpu,
+    sym_to_upper_bwd_hpu,
+    sym_to_upper_hpu,
+    vec_to_sym_bwd_hpu,
+    vec_to_sym_hpu,
+)
 from .mps_kernels import (
     MPS_SHADER_AVAILABLE,
     ensure_sym_mps,
@@ -67,7 +81,9 @@ def _unpack_threshold(
 
 
 def _has_native_backend(t: torch.Tensor) -> bool:
-    """True when ``t`` has a native C++ / Metal / Triton kernel (ignoring compile state)."""
+    """True when ``t`` has a native C++ / Metal / Triton / HPU kernel (ignoring compile state)."""
+    if is_hpu_tensor(t):
+        return t.dtype in _NATIVE_DTYPES
     dt = t.device.type
     if dt == "cpu":
         return t.dtype in _NATIVE_DTYPES and get_cpu_ext() is not None
@@ -78,9 +94,18 @@ def _has_native_backend(t: torch.Tensor) -> bool:
     return False
 
 
+def _can_run_hpu(t: torch.Tensor) -> bool:
+    return (
+        is_hpu_tensor(t)
+        and t.dtype in _NATIVE_DTYPES
+        and not torch.compiler.is_compiling()
+    )
+
+
 def _can_run_cpu(t: torch.Tensor) -> bool:
     return (
         t.device.type == "cpu"
+        and not is_hpu_tensor(t)
         and t.dtype in _NATIVE_DTYPES
         and not torch.compiler.is_compiling()
         and get_cpu_ext() is not None
@@ -152,6 +177,10 @@ def _run_loewner_hadamard_native(
     thresh_val: float,
 ) -> torch.Tensor:
     sc_exp = sc_val if has_sc else None
+    if is_hpu_tensor(s_w):
+        return loewner_hadamard_hpu(
+            s_w, G_w, op, exp_t, has_thresh, thresh_val, scalar_exp=sc_exp
+        )
     dt = s_w.device.type
     if dt == "cpu":
         ext = get_cpu_ext()
@@ -186,7 +215,14 @@ def _run_phi_hadamard_native(
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     sc_exp = sc_val if has_sc else None
     dt = lam_w.device.type
-    if dt == "cpu":
+    if is_hpu_tensor(lam_w):
+        KJ_o, ZJ_o = loewner_phi_hadamard_hpu(
+            lam_w, f_lam_w, J_w, op, exp_t, has_thresh, thresh_val, need_Q, need_P,
+            scalar_exp=sc_exp,
+        )
+        KJ = KJ_o if KJ_o is not None else torch.empty(0, dtype=J_w.dtype, device=J_w.device)
+        ZJ = ZJ_o if ZJ_o is not None else torch.empty(0, dtype=J_w.dtype, device=J_w.device)
+    elif dt == "cpu":
         ext = get_cpu_ext()
         assert ext is not None
         p_cpu = (
@@ -229,7 +265,14 @@ def _run_psi_hadamard_native(
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     sc_exp = sc_val if has_sc else None
     dt = lam_w.device.type
-    if dt == "cpu":
+    if is_hpu_tensor(lam_w):
+        H_o, W_o = loewner_psi_hadamard_hpu(
+            lam_w, f_lam_w, J_w, op, exp_t, has_thresh, thresh_val, need_Q, need_P,
+            scalar_exp=sc_exp,
+        )
+        H = H_o if H_o is not None else torch.empty(0, dtype=J_w.dtype, device=J_w.device)
+        W = W_o if W_o is not None else torch.empty(0, dtype=J_w.dtype, device=J_w.device)
+    elif dt == "cpu":
         ext = get_cpu_ext()
         assert ext is not None
         p_cpu = (
@@ -258,6 +301,8 @@ def _run_psi_hadamard_native(
 
 
 def _run_sym_to_upper_native(X: torch.Tensor, preserve_norm: bool, upper: bool) -> torch.Tensor:
+    if is_hpu_tensor(X):
+        return sym_to_upper_hpu(X, preserve_norm, upper)
     dt = X.device.type
     if dt == "cpu":
         ext = get_cpu_ext()
@@ -271,6 +316,8 @@ def _run_sym_to_upper_native(X: torch.Tensor, preserve_norm: bool, upper: bool) 
 def _run_sym_to_upper_bwd_native(
     grad_out: torch.Tensor, n: int, preserve_norm: bool, upper: bool
 ) -> torch.Tensor:
+    if is_hpu_tensor(grad_out):
+        return sym_to_upper_bwd_hpu(grad_out, n, preserve_norm, upper)
     dt = grad_out.device.type
     if dt == "cpu":
         ext = get_cpu_ext()
@@ -284,6 +331,8 @@ def _run_sym_to_upper_bwd_native(
 def _run_vec_to_sym_native(
     v: torch.Tensor, n: int, preserve_norm: bool, upper: bool
 ) -> torch.Tensor:
+    if is_hpu_tensor(v):
+        return vec_to_sym_hpu(v, n, preserve_norm, upper)
     dt = v.device.type
     if dt == "cpu":
         ext = get_cpu_ext()
@@ -297,6 +346,8 @@ def _run_vec_to_sym_native(
 def _run_vec_to_sym_bwd_native(
     grad_X: torch.Tensor, preserve_norm: bool, upper: bool
 ) -> torch.Tensor:
+    if is_hpu_tensor(grad_X):
+        return vec_to_sym_bwd_hpu(grad_X, preserve_norm, upper)
     dt = grad_X.device.type
     if dt == "cpu":
         ext = get_cpu_ext()
@@ -437,6 +488,10 @@ def loewner_matrix(
         else:
             s_work, exp_t, sc_exp = s, None, None
 
+        if _can_run_hpu(s_work):
+            return loewner_matrix_hpu(
+                s_work, op, exp_t, has_thresh, thresh_val, scalar_exp=sc_exp
+            )
         if _can_run_cpu(s_work):
             ext = get_cpu_ext()
             assert ext is not None
@@ -502,6 +557,8 @@ def loewner_generic(
             if epsilon is None
             else float(epsilon)
         )
+        if _can_run_hpu(s):
+            return loewner_generic_hpu(s, s_modified, s_derivative, eps)
         if _can_run_cpu(s):
             ext = get_cpu_ext()
             assert ext is not None
@@ -573,6 +630,8 @@ def loewner_generic_hadamard(
             if epsilon is None
             else float(epsilon)
         )
+        if _can_run_hpu(s):
+            return loewner_generic_hadamard_hpu(s, s_modified, s_derivative, G, eps)
         if _can_run_cpu(s):
             ext = get_cpu_ext()
             assert ext is not None
@@ -725,10 +784,17 @@ class _EnsureSymFn(Function):
 
 
 def ensure_sym(matrix: torch.Tensor) -> torch.Tensor:
-    """Single-pass autograd-safe ``0.5 * (X + X^T)`` on CPU and Apple MPS."""
+    """Single-pass autograd-safe ``0.5 * (X + X^T)`` on CPU, Apple MPS, and HPU."""
+    if is_hpu_tensor(matrix):
+        with _no_hpu_autocast(matrix.device.type):
+            return 0.5 * (matrix + matrix.mT)
     if not (_can_run_cpu(matrix) or _can_run_mps(matrix)):
         return (matrix + matrix.mT) / 2
     if torch.is_grad_enabled() and matrix.requires_grad:
+        # On CPU, Python autograd.Function frame transitions cost ~80us; for L1/L2-cached
+        # matrices (< 256K elements), C++ ATen `(X + X.mT) * 0.5` is strictly faster.
+        if matrix.device.type == "cpu" and matrix.numel() < 262144:
+            return 0.5 * (matrix + matrix.mT)
         return _EnsureSymFn.apply(matrix)
     return _ensure_sym_raw(matrix)
 
@@ -904,20 +970,28 @@ def small_solve_lt(L: torch.Tensor, U: torch.Tensor) -> torch.Tensor:
 class _ClampedLogMatrixFn(Function):
     @staticmethod
     def forward(ctx, X: torch.Tensor, thresh: float) -> torch.Tensor:
-        X_sym = ensure_sym(X)
-        s, U = torch.linalg.eigh(X_sym)
-        s_clamped = s.clamp(min=thresh)
-        log_s = s_clamped.log()
-        ctx.save_for_backward(s, U)
-        ctx.thresh = thresh
-        return ensure_sym((U * log_s.unsqueeze(-2)) @ U.mT)
+        with _no_hpu_autocast(X.device.type):
+            X_sym = ensure_sym(X)
+            if is_hpu_tensor(X_sym) and X_sym.ndim > 3:
+                n = X_sym.shape[-1]
+                s_3d, U_3d = torch.linalg.eigh(X_sym.reshape(-1, n, n))
+                s = s_3d.reshape(*X_sym.shape[:-2], n)
+                U = U_3d.reshape_as(X_sym)
+            else:
+                s, U = torch.linalg.eigh(X_sym)
+            s_clamped = s.clamp(min=thresh)
+            log_s = s_clamped.log()
+            ctx.save_for_backward(s, U)
+            ctx.thresh = thresh
+            return ensure_sym((U * log_s.unsqueeze(-2)) @ U.mT)
 
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor):
         s, U = ctx.saved_tensors
-        G = U.mT @ ensure_sym(grad_output.to(U.dtype)) @ U
-        LG = loewner_hadamard(s, G, OP_LOG, threshold=ctx.thresh)
-        return ensure_sym(U @ LG @ U.mT), None
+        with _no_hpu_autocast(s.device.type):
+            G = U.mT @ ensure_sym(grad_output.to(U.dtype)) @ U
+            LG = loewner_hadamard(s, G, OP_LOG, threshold=ctx.thresh)
+            return ensure_sym(U @ LG @ U.mT), None
 
 
 def clamped_log_eig(
@@ -960,22 +1034,37 @@ def pairwise_airm_distance(
     """
     from spd_learn.functional.numerical import get_epsilon
 
-    P_sym = ensure_sym(P)
-    Q_sym = ensure_sym(Q)
-    n = P_sym.shape[-1]
-    L = torch.linalg.cholesky(P_sym)
-    eye = torch.eye(n, dtype=L.dtype, device=L.device).expand_as(L)
-    Linv = torch.linalg.solve_triangular(L, eye, upper=False)
-    # C_{..., i, j} = sym(Linv_{..., i} @ Q_{..., j} @ Linv_{..., i}^T)
-    Linv_i = Linv.unsqueeze(-3)
-    Q_j = Q_sym.unsqueeze(-4)
-    C = ensure_sym(Linv_i @ Q_j @ Linv_i.mT)
-    lam = torch.linalg.eigvalsh(C)
-    floor = float(get_epsilon(lam.dtype, "eigval_log")) if eps is None else float(eps)
-    d_sq = lam.clamp(min=floor).log().square().sum(dim=-1)
-    if squared:
-        return d_sq
-    return (d_sq + floor * floor).sqrt()
+    with _no_hpu_autocast(P.device.type):
+        P_sym = ensure_sym(P)
+        Q_sym = ensure_sym(Q)
+        n = P_sym.shape[-1]
+        hpu_path = is_hpu_tensor(P_sym)
+        if hpu_path and P_sym.ndim > 3:
+            P_3d = P_sym.reshape(-1, n, n)
+            L_3d = torch.linalg.cholesky(P_3d)
+            eye_3d = torch.eye(n, dtype=L_3d.dtype, device=L_3d.device).expand_as(L_3d)
+            Linv = torch.linalg.solve_triangular(L_3d, eye_3d, upper=False).reshape_as(P_sym)
+        else:
+            L = torch.linalg.cholesky(P_sym)
+            eye = torch.eye(n, dtype=L.dtype, device=L.device).expand_as(L)
+            Linv = torch.linalg.solve_triangular(L, eye, upper=False)
+        # C_{..., i, j} = sym(Linv_{..., i} @ Q_{..., j} @ Linv_{..., i}^T)
+        Linv_i = Linv.unsqueeze(-3)
+        Q_j = Q_sym.unsqueeze(-4)
+        C = ensure_sym(Linv_i @ Q_j @ Linv_i.mT)
+        if hpu_path and C.ndim > 3:
+            lam = torch.linalg.eigvalsh(C.reshape(-1, n, n)).reshape(*C.shape[:-2], n)
+        else:
+            lam = torch.linalg.eigvalsh(C)
+        floor = float(get_epsilon(lam.dtype, "eigval_log")) if eps is None else float(eps)
+        d_sq = lam.clamp(min=floor).log().square().sum(dim=-1)
+        same = (P_sym.unsqueeze(-3) == Q_sym.unsqueeze(-4)).all(dim=(-2, -1))
+        d_sq = torch.where(same, torch.zeros_like(d_sq), d_sq)
+        if squared:
+            return d_sq
+        positive = d_sq > 0
+        safe = torch.where(positive, d_sq, torch.ones_like(d_sq)).sqrt()
+        return torch.where(positive, safe, torch.zeros_like(d_sq))
 
 
 def pairwise_bures_distance(
@@ -993,21 +1082,143 @@ def pairwise_bures_distance(
     from spd_learn.functional.core import matrix_sqrt
     from spd_learn.functional.numerical import get_epsilon
 
-    P_sym = ensure_sym(P)
-    Q_sym = ensure_sym(Q)
-    floor = float(get_epsilon(P_sym.dtype, "eigval_sqrt")) if eps is None else float(eps)
-    P_half = matrix_sqrt.apply(P_sym)
-    tr_P = P_sym.diagonal(dim1=-2, dim2=-1).sum(dim=-1).unsqueeze(-1)
-    tr_Q = Q_sym.diagonal(dim1=-2, dim2=-1).sum(dim=-1).unsqueeze(-2)
-    P_half_i = P_half.unsqueeze(-3)
-    Q_j = Q_sym.unsqueeze(-4)
-    prod = ensure_sym(P_half_i @ Q_j @ P_half_i)
-    eig_prod = torch.linalg.eigvalsh(prod)
-    cross_tr = eig_prod.clamp(min=floor).sqrt().sum(dim=-1)
-    d_sq = (tr_P + tr_Q - 2.0 * cross_tr).clamp_min(0.0)
-    if squared:
-        return d_sq
-    return (d_sq + floor * floor).sqrt()
+    with _no_hpu_autocast(P.device.type):
+        orig_dtype = P.dtype
+        P_sym = ensure_sym(P)
+        Q_sym = ensure_sym(Q)
+        n = P_sym.shape[-1]
+        hpu_path = is_hpu_tensor(P_sym)
+        floor = float(get_epsilon(orig_dtype, "eigval_sqrt")) if eps is None else float(eps)
+        if P is Q:
+            a = b = (
+                matrix_sqrt.apply(P_sym.reshape(-1, n, n)).reshape_as(P_sym)
+                if (hpu_path and P_sym.ndim > 3)
+                else matrix_sqrt.apply(P_sym)
+            )
+        elif P_sym.shape == Q_sym.shape:
+            cat = torch.cat([P_sym, Q_sym], dim=0)
+            cat_rt = (
+                matrix_sqrt.apply(cat.reshape(-1, n, n)).reshape_as(cat)
+                if (hpu_path and cat.ndim > 3)
+                else matrix_sqrt.apply(cat)
+            )
+            a, b = cat_rt.chunk(2, dim=0)
+        else:
+            a = (
+                matrix_sqrt.apply(P_sym.reshape(-1, n, n)).reshape_as(P_sym)
+                if (hpu_path and P_sym.ndim > 3)
+                else matrix_sqrt.apply(P_sym)
+            )
+            b = (
+                matrix_sqrt.apply(Q_sym.reshape(-1, n, n)).reshape_as(Q_sym)
+                if (hpu_path and Q_sym.ndim > 3)
+                else matrix_sqrt.apply(Q_sym)
+            )
+
+        if orig_dtype == torch.float32 and not hpu_path and P.device.type != "mps":
+            a_w, b_w = a.double(), b.double()
+            eig_floor = 0.0
+        else:
+            a_w, b_w = a, b
+            eig_floor = floor * floor
+
+        tr_P = a_w.square().sum(dim=(-2, -1)).unsqueeze(-1)
+        tr_Q = b_w.square().sum(dim=(-2, -1)).unsqueeze(-2)
+        q_clamped = ensure_sym(b_w @ b_w.mT)
+        a_i = a_w.unsqueeze(-3)
+        prod = ensure_sym(a_i @ q_clamped.unsqueeze(-4) @ a_i)
+        if hpu_path and prod.ndim > 3:
+            eig_prod = torch.linalg.eigvalsh(prod.reshape(-1, n, n)).reshape(*prod.shape[:-2], n)
+        else:
+            eig_prod = torch.linalg.eigvalsh(prod)
+        same = (P_sym.unsqueeze(-3) == Q_sym.unsqueeze(-4)).all(dim=(-2, -1))
+        # Guard eig_prod > 0 so backward through sqrt has finite derivative even when a_i*b_j is singular
+        pos_eig = eig_prod > max(eig_floor, 1e-30)
+        safe_eig = torch.where(pos_eig, eig_prod, torch.ones_like(eig_prod)).sqrt()
+        cross_tr = torch.where(pos_eig, safe_eig, torch.zeros_like(eig_prod)).sum(dim=-1)
+        d_sq = (tr_P + tr_Q - 2.0 * cross_tr).clamp_min(0.0)
+        d_sq = torch.where(same, torch.zeros_like(d_sq), d_sq)
+        if squared:
+            return d_sq.to(dtype=orig_dtype)
+        positive = d_sq > 0
+        safe = torch.where(positive, d_sq, torch.ones_like(d_sq)).sqrt()
+        return torch.where(positive, safe, torch.zeros_like(d_sq)).to(dtype=orig_dtype)
+
+
+def pairwise_lem_distance(
+    P: torch.Tensor,
+    Q: torch.Tensor,
+    *,
+    squared: bool = False,
+) -> torch.Tensor:
+    """``O(T + S)`` isometric vectorized Log-Euclidean pairwise distance (zero 5-D matrix diff)."""
+    from spd_learn.functional.core import matrix_log
+
+    with _no_hpu_autocast(P.device.type):
+        P_s = ensure_sym(P)
+        n = P_s.shape[-1]
+        if P is Q:
+            log_P = log_Q = matrix_log.apply(
+                P_s.reshape(-1, n, n) if (is_hpu_tensor(P_s) and P_s.ndim > 3) else P_s
+            ).reshape_as(P_s)
+        elif P.shape == Q.shape:
+            Q_s = ensure_sym(Q)
+            cat = torch.cat([P_s, Q_s], dim=0)
+            cat_log = matrix_log.apply(
+                cat.reshape(-1, n, n) if (is_hpu_tensor(cat) and cat.ndim > 3) else cat
+            ).reshape_as(cat)
+            log_P, log_Q = cat_log.chunk(2, dim=0)
+        else:
+            Q_s = ensure_sym(Q)
+            log_P = matrix_log.apply(
+                P_s.reshape(-1, n, n) if (is_hpu_tensor(P_s) and P_s.ndim > 3) else P_s
+            ).reshape_as(P_s)
+            log_Q = matrix_log.apply(
+                Q_s.reshape(-1, n, n) if (is_hpu_tensor(Q_s) and Q_s.ndim > 3) else Q_s
+            ).reshape_as(Q_s)
+
+        v_p = sym_to_upper(log_P, preserve_norm=True, upper=True)
+        v_q = sym_to_upper(log_Q, preserve_norm=True, upper=True)
+        diff = v_p.unsqueeze(-2) - v_q.unsqueeze(-3)
+        d_sq = diff.square().sum(dim=-1)
+        if squared:
+            return d_sq
+        positive = d_sq > 0
+        safe = torch.where(positive, d_sq, torch.ones_like(d_sq)).sqrt()
+        return torch.where(positive, safe, torch.zeros_like(d_sq))
+
+
+def pairwise_lcm_distance(
+    P: torch.Tensor,
+    Q: torch.Tensor,
+    *,
+    squared: bool = False,
+) -> torch.Tensor:
+    """``O(T + S)`` packed lower-triangular Log-Cholesky pairwise distance (zero 5-D matrix diff)."""
+    from spd_learn.functional.metrics import cholesky_log
+
+    with _no_hpu_autocast(P.device.type):
+        P_s = ensure_sym(P)
+        if P is Q:
+            chol_P = chol_Q = cholesky_log.apply(P_s)
+        elif P.shape == Q.shape:
+            Q_s = ensure_sym(Q)
+            cat = torch.cat([P_s, Q_s], dim=0)
+            chol_P, chol_Q = cholesky_log.apply(cat).chunk(2, dim=0)
+        else:
+            Q_s = ensure_sym(Q)
+            chol_P = cholesky_log.apply(P_s)
+            chol_Q = cholesky_log.apply(Q_s)
+
+        v_p = sym_to_upper(chol_P, preserve_norm=False, upper=False)
+        v_q = sym_to_upper(chol_Q, preserve_norm=False, upper=False)
+        diff = v_p.unsqueeze(-2) - v_q.unsqueeze(-3)
+        d_sq = diff.square().sum(dim=-1)
+        if squared:
+            return d_sq
+        positive = d_sq > 0
+        safe = torch.where(positive, d_sq, torch.ones_like(d_sq)).sqrt()
+        return torch.where(positive, safe, torch.zeros_like(d_sq))
 
 
 __all__ = [
@@ -1031,6 +1242,8 @@ __all__ = [
     "loewner_sqrt",
     "pairwise_airm_distance",
     "pairwise_bures_distance",
+    "pairwise_lcm_distance",
+    "pairwise_lem_distance",
     "small_gevd_reduce",
     "small_solve_lt",
     "sym_to_upper",

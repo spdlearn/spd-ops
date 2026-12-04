@@ -53,6 +53,8 @@ def _sync(device: str) -> None:
         torch.cuda.synchronize()
     elif device == "mps":
         torch.mps.synchronize()
+    elif device == "hpu":
+        torch.hpu.synchronize()
 
 
 def _bench(
@@ -675,7 +677,7 @@ def exp6_torch_compile(device: str) -> List[Dict[str, Any]]:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run spd-ops experimentation suite")
-    parser.add_argument("--device", choices=["cpu", "mps", "cuda"], default="cpu")
+    parser.add_argument("--device", choices=["cpu", "mps", "cuda", "hpu"], default="cpu")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
 
@@ -686,6 +688,11 @@ def main() -> None:
     elif dev == "mps":
         assert torch.backends.mps.is_available(), "MPS requested but unavailable"
         hw = f"Apple Silicon MPS ({platform.machine()})"
+    elif dev == "hpu":
+        assert getattr(torch, "hpu", None) is not None and torch.hpu.is_available(), (
+            "HPU requested but unavailable"
+        )
+        hw = f"Intel Gaudi HPU ({getattr(torch.hpu, 'get_device_name', lambda: 'Gaudi')()})"
     else:
         hw = f"CPU ({platform.processor() or platform.machine()}, {torch.get_num_threads()} threads)"
 

@@ -1,6 +1,6 @@
 # Copyright (c) 2026 SPD Learn Developers
 # SPDX-License-Identifier: BSD-3-Clause
-"""Optional fused CPU (C++), Apple MPS (Metal), and CUDA (Triton) kernels for ``spd_learn``."""
+"""Optional fused CPU (C++), Apple MPS (Metal), CUDA (Triton), and Intel Gaudi HPU kernels for ``spd_learn``."""
 
 from ._patch import disable, enable, enabled, is_enabled, status
 from .ops import (
@@ -19,6 +19,8 @@ from .ops import (
     loewner_sqrt,
     pairwise_airm_distance,
     pairwise_bures_distance,
+    pairwise_lcm_distance,
+    pairwise_lem_distance,
     small_gevd_reduce,
     small_solve_lt,
     sym_to_upper,
@@ -48,6 +50,8 @@ __all__ = [
     "loewner_sqrt",
     "pairwise_airm_distance",
     "pairwise_bures_distance",
+    "pairwise_lcm_distance",
+    "pairwise_lem_distance",
     "small_gevd_reduce",
     "small_solve_lt",
     "status",
