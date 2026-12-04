@@ -355,9 +355,9 @@ def test_gradcheck_all_spd_learn_ops_with_spd_ops_enabled():
         assert torch.autograd.gradcheck(sl_func.parallel_transport_airm, (V, P, Q))
 
         # Preconditioned path
-        assert torch.autograd.gradcheck(lambda p, q: sl_gevd.gevd_log_map(p, q, precond=True), (P, Q))
+        assert torch.autograd.gradcheck(lambda p, q: sl_func.log_map_airm(p, q, precond=True), (P, Q))
         assert torch.autograd.gradcheck(
-            lambda v, p, q: sl_gevd.gevd_parallel_transport(v, p, q, precond=True),
+            lambda v, p, q: sl_func.parallel_transport_airm(v, p, q, precond=True),
             (V, P, Q),
         )
 
