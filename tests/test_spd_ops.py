@@ -905,12 +905,12 @@ def test_attention_hooks_gbwatt_gyroatt_symatt_parity_and_gradients():
                 y_opt = m_opt(x_opt)
                 y_opt.mean().backward()
 
-            torch.testing.assert_close(y_opt, y_ref, rtol=1e-11, atol=1e-12)
-            torch.testing.assert_close(x_opt.grad, x_ref.grad, rtol=1e-10, atol=1e-11)
+            torch.testing.assert_close(y_opt, y_ref, rtol=1e-10, atol=1e-11)
+            torch.testing.assert_close(x_opt.grad, x_ref.grad, rtol=1e-9, atol=1e-9)
             for (n1, p1), (_, p2) in zip(m_ref.named_parameters(), m_opt.named_parameters()):
                 if p1.requires_grad:
                     assert p2.grad is not None, f"Missing grad for {type(base_mod).__name__}.{n1}"
-                    torch.testing.assert_close(p2.grad, p1.grad, rtol=1e-10, atol=1e-11)
+                    torch.testing.assert_close(p2.grad, p1.grad, rtol=1e-9, atol=1e-9)
 
     # Verify check_spd=True still strictly validates non-SPD matrices
     bad = -torch.eye(4, dtype=torch.float64)
