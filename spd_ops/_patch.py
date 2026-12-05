@@ -1024,7 +1024,7 @@ def enable(
     fused_gevd_backward: bool = True,
     small_cholesky: bool = True,
     broadcast_gevd: bool = True,
-    parallel_eigh: bool = True,
+    parallel_eigh: Optional[bool] = None,
     sym_ops: bool = True,
     attention_ops: bool = True,
     hpu_ops_integration: bool = True,
@@ -1036,6 +1036,12 @@ def enable(
     unpatched state (equivalent to calling :func:`disable`).
     """
     global _ENABLED, _HPU_OPS_UNDO
+
+    if parallel_eigh is None:
+        # Measured faster only on Apple Accelerate. With MKL on Linux the LAPACK
+        # calls already use the cores and a second level of threads slows them
+        # down (0.65x-0.94x on GitHub's 2-core runners), so it is opt-in there.
+        parallel_eigh = sys.platform == "darwin"
 
     with _LOCK:
         if _ENABLED:

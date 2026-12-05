@@ -984,7 +984,11 @@ def test_parallel_eigh_hook_parity_and_reversibility():
     with spd_ops.enabled(parallel_eigh=False):
         assert "parallel_eigh" not in spd_ops.status()["hooks"]
         ref = run()
-    with spd_ops.enabled():
+    import sys
+
+    with spd_ops.enabled():  # default: on for Apple Accelerate, opt-in elsewhere
+        assert ("parallel_eigh" in spd_ops.status()["hooks"]) == (sys.platform == "darwin")
+    with spd_ops.enabled(parallel_eigh=True):
         assert "parallel_eigh" in spd_ops.status()["hooks"]
         assert sl_func.autograd.modeig_forward is not orig_forward
         out = run()

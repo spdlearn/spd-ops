@@ -7,6 +7,11 @@ single stage is 70-80% of every GEVD/EVD map in ``spd_learn``. The call releases
 the GIL, so splitting the batch across threads scales with cores, and each matrix
 still goes through the same LAPACK routine.
 
+This pays off when LAPACK itself runs one matrix on one core, as Apple Accelerate
+does at these sizes (3x-6x on 8 threads). MKL on Linux already threads inside each
+call, and the extra level of threads made it slower in CI, so ``spd_ops.enable()``
+turns this on by default on macOS only.
+
 Run ``python benchmarks/bench_parallel_eigh.py`` to print the speedup on this machine.
 """
 
