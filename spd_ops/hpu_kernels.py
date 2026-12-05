@@ -557,10 +557,11 @@ def hpu_gevd_3d(
     with _no_hpu_autocast(P.device.type):
         if P.ndim <= 3:
             return orig_gevd(P, Q, precond=precond, compute_B=compute_B)
-        lead = Q.shape[:-2]
+        # P and Q may carry different (broadcastable) batch shapes
+        lead = torch.broadcast_shapes(P.shape[:-2], Q.shape[:-2])
         n = Q.shape[-1]
-        P_3d = P.reshape(-1, n, n)
-        Q_3d = Q.reshape(-1, n, n)
+        P_3d = P.expand(*lead, n, n).reshape(-1, n, n)
+        Q_3d = Q.expand(*lead, n, n).reshape(-1, n, n)
         lam_3d, A_3d, B_3d = orig_gevd(P_3d, Q_3d, precond=precond, compute_B=compute_B)
         lam = lam_3d.reshape(*lead, n)
         A = A_3d.reshape(*lead, n, n)
@@ -579,9 +580,13 @@ def hpu_gevd_eigvals_3d(
     with _no_hpu_autocast(P.device.type):
         if P.ndim <= 3:
             return orig_gevd_eigvals(P, Q, precond=precond)
-        lead = Q.shape[:-2]
+        lead = torch.broadcast_shapes(P.shape[:-2], Q.shape[:-2])
         n = Q.shape[-1]
-        lam_3d = orig_gevd_eigvals(P.reshape(-1, n, n), Q.reshape(-1, n, n), precond=precond)
+        lam_3d = orig_gevd_eigvals(
+            P.expand(*lead, n, n).reshape(-1, n, n),
+            Q.expand(*lead, n, n).reshape(-1, n, n),
+            precond=precond,
+        )
         return lam_3d.reshape(*lead, n)
 
 

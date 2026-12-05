@@ -355,9 +355,9 @@ def test_gradcheck_all_spd_learn_ops_with_spd_ops_enabled():
         assert torch.autograd.gradcheck(sl_func.parallel_transport_airm, (V, P, Q))
 
         # Preconditioned path
-        assert torch.autograd.gradcheck(lambda p, q: sl_gevd.gevd_log_map(p, q, precond=True), (P, Q))
+        assert torch.autograd.gradcheck(lambda p, q: sl_func.log_map_airm(p, q, precond=True), (P, Q))
         assert torch.autograd.gradcheck(
-            lambda v, p, q: sl_gevd.gevd_parallel_transport(v, p, q, precond=True),
+            lambda v, p, q: sl_func.parallel_transport_airm(v, p, q, precond=True),
             (V, P, Q),
         )
 
@@ -412,15 +412,15 @@ def test_broadcast_shared_P_and_5d_attention_gevd_parity_and_gradcheck():
         spd_ops.disable()
         p0 = P_shared.detach().clone().requires_grad_(True)
         q0 = Q_batch.detach().clone().requires_grad_(True)
-        y_ref = sl_gevd.gevd_log_map(p0, q0, precond=precond)
-        d_ref = sl_gevd.gevd_airm_distance(p0, q0, precond=precond)
+        y_ref = sl_func.log_map_airm(p0, q0, precond=precond)
+        d_ref = sl_func.airm_distance(p0, q0, precond=precond)
         (y_ref.sum() + d_ref.sum()).backward()
 
         with spd_ops.enabled():
             p1 = P_shared.detach().clone().requires_grad_(True)
             q1 = Q_batch.detach().clone().requires_grad_(True)
-            y_opt = sl_gevd.gevd_log_map(p1, q1, precond=precond)
-            d_opt = sl_gevd.gevd_airm_distance(p1, q1, precond=precond)
+            y_opt = sl_func.log_map_airm(p1, q1, precond=precond)
+            d_opt = sl_func.airm_distance(p1, q1, precond=precond)
             (y_opt.sum() + d_opt.sum()).backward()
 
         torch.testing.assert_close(y_opt, y_ref, rtol=1e-12, atol=1e-13)
@@ -436,7 +436,7 @@ def test_broadcast_shared_P_and_5d_attention_gevd_parity_and_gradcheck():
     with spd_ops.enabled():
         assert torch.autograd.gradcheck(sl_func.log_map_airm, (P_1, Q_5))
         assert torch.autograd.gradcheck(
-            lambda p, q: sl_gevd.gevd_log_map(p, q, precond=True), (P_1, Q_5)
+            lambda p, q: sl_func.log_map_airm(p, q, precond=True), (P_1, Q_5)
         )
         assert torch.autograd.gradcheck(sl_func.airm_distance, (P_tok, Q_tok))
 

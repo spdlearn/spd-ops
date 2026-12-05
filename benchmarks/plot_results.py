@@ -78,7 +78,7 @@ def plot_stability(data: Dict[str, Any], out_dir: Path) -> Path:
     ax2.loglog(cs, e_evd, "--^", color=C_ORANGE, linewidth=1.6, label="Legacy multi-EVD")
     ax2.loglog(cs, e_raw, "-o", color=C_BLUE, linewidth=1.6, label="GEVD (precond=False)")
     ax2.loglog(cs, e_pre, "-s", color=C_GREEN, linewidth=2.0, label="GEVD + Jacobi precond (App. E.2)")
-    ax2.set_xlabel(r"Diagonal scaling condition number $\kappa(P)$")
+    ax2.set_xlabel(r"Condition number of diagonal gains $\kappa_2(D^2)$")
     ax2.set_ylabel("Relative error in AIRM distance")
     ax2.set_title("(b) Ill-Conditioned Congruence Preconditioning")
     ax2.legend(fontsize=8.5, loc="upper left")

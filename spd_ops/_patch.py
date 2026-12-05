@@ -352,7 +352,9 @@ def _install_gevd_backward_hooks(gevd_mod: Any) -> None:
         )
         grad_P = grad_Q = None
         if needs_P or needs_Q:
-            E_bar = (ensure_sym(V) @ E @ (grad_out + grad_out.mT)).sum_to_size(E.shape)
+            E_bar = (
+                ensure_sym(V.to(E.dtype)) @ E @ (grad_out + grad_out.mT)
+            ).sum_to_size(E.shape)
             J = A @ E_bar.to(A.dtype).mT @ B
             H, W = loewner_psi_hadamard(
                 lam,
@@ -468,7 +470,7 @@ def _install_small_cholesky_hooks(gevd_mod: Any, *, broadcast_gevd: bool = True)
         if is_hpu_tensor(P):
             return hpu_gevd_3d(P, Q, orig_gevd, precond=precond, compute_B=compute_B)
 
-        if not can_use_small_cpu_gevd(P):
+        if P.shape != Q.shape or not can_use_small_cpu_gevd(P):
             return orig_gevd(P, Q, precond=precond, compute_B=compute_B)
 
         P_sym = ensure_sym(P)
@@ -534,7 +536,7 @@ def _install_small_cholesky_hooks(gevd_mod: Any, *, broadcast_gevd: bool = True)
         if is_hpu_tensor(P):
             return hpu_gevd_eigvals_3d(P, Q, orig_gevd_eigvals, precond=precond)
 
-        if not can_use_small_cpu_gevd(P):
+        if P.shape != Q.shape or not can_use_small_cpu_gevd(P):
             return orig_gevd_eigvals(P, Q, precond=precond)
 
         P_sym = ensure_sym(P)

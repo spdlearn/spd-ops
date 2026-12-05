@@ -35,7 +35,6 @@ import torch
 import spd_ops
 import spd_learn.functional as F
 import spd_learn.functional.core as C
-import spd_learn.functional.gevd as sl_gevd
 import spd_learn.functional.loewner as L
 
 from spd_learn.models import SPDNet
@@ -182,18 +181,18 @@ def exp1_numerical_stability(device: str) -> Dict[str, Any]:
         P64 = D @ P64 @ D
         Q64 = D @ Q64 @ D
         # Reference in fp64 with Jacobi preconditioning
-        ref_dist = float(sl_gevd.gevd_airm_distance(P64, Q64, precond=True).item())
+        ref_dist = float(F.airm_distance(P64, Q64, precond=True).item())
 
         P_d = P64.to(device=device, dtype=dtype)
         Q_d = Q64.to(device=device, dtype=dtype)
         with spd_ops.enabled():
             try:
-                d_nopre = float(sl_gevd.gevd_airm_distance(P_d, Q_d, precond=False).item())
+                d_nopre = float(F.airm_distance(P_d, Q_d, precond=False).item())
                 err_nopre = abs(d_nopre - ref_dist) / max(ref_dist, 1e-30)
             except Exception:
                 err_nopre = float("nan")
             try:
-                d_pre = float(sl_gevd.gevd_airm_distance(P_d, Q_d, precond=True).item())
+                d_pre = float(F.airm_distance(P_d, Q_d, precond=True).item())
                 err_pre = abs(d_pre - ref_dist) / max(ref_dist, 1e-30)
             except Exception:
                 err_pre = float("nan")
