@@ -24,6 +24,7 @@ from .hpu_kernels import (
     is_hpu_tensor,
     maybe_enable_hpu_ops,
 )
+from ._parallel import _chunks, batched_eigh, batched_eigvalsh
 from .mps_kernels import MPS_SHADER_AVAILABLE
 from .ops import (
     OP_EXP,
@@ -404,11 +405,39 @@ def _compress_broadcast_batch(P: torch.Tensor) -> Optional[torch.Tensor]:
     return P[tuple(slc)]
 
 
-def _install_small_cholesky_hooks(gevd_mod: Any, *, broadcast_gevd: bool = True) -> None:
+def _install_small_cholesky_hooks(
+    gevd_mod: Any, *, broadcast_gevd: bool = True, parallel_eigh: bool = True
+) -> None:
     from spd_learn.functional.numerical import get_epsilon
 
     orig_gevd = gevd_mod._gevd
     orig_gevd_eigvals = gevd_mod._gevd_eigvals
+    eigh = batched_eigh if parallel_eigh else torch.linalg.eigh
+    eigvalsh = batched_eigvalsh if parallel_eigh else torch.linalg.eigvalsh
+
+    def _parallel_gevd(P, Q, *, precond: bool = False, compute_B: bool = True):
+        """``spd_learn``'s ``_gevd`` with the eigensolver split across threads."""
+        L, C, d, d_inv = gevd_mod._cholesky_reduce(P, Q, precond=precond)
+        lam, U = batched_eigh(C)
+        with gevd_mod._no_autocast(L.device):
+            A = (L @ U).mT
+            if d_inv is not None:
+                A = A * d_inv.unsqueeze(-2)
+            B = None
+            if compute_B:
+                B = torch.linalg.solve_triangular(L.mT, U, upper=True)
+                if d is not None:
+                    B = d.unsqueeze(-1) * B
+        return lam, A, B
+
+    def _parallel_gevd_eigvals(P, Q, *, precond: bool = False):
+        _, C, _, _ = gevd_mod._cholesky_reduce(P, Q, precond=precond)
+        return batched_eigvalsh(C)
+
+    if parallel_eigh:
+        cpu_gevd, cpu_gevd_eigvals = _parallel_gevd, _parallel_gevd_eigvals
+    else:
+        cpu_gevd, cpu_gevd_eigvals = orig_gevd, orig_gevd_eigvals
 
     def _fast_gevd(
         P: torch.Tensor,
@@ -454,7 +483,7 @@ def _install_small_cholesky_hooks(gevd_mod: Any, *, broadcast_gevd: bool = True)
                     lam = lam_3d.reshape(*C.shape[:-2], n)
                     U = U_3d.reshape_as(C)
                 else:
-                    lam, U = torch.linalg.eigh(C)
+                    lam, U = eigh(C)
 
                 A = (L_u @ U).mT
                 if d_inv is not None:
@@ -471,7 +500,8 @@ def _install_small_cholesky_hooks(gevd_mod: Any, *, broadcast_gevd: bool = True)
             return hpu_gevd_3d(P, Q, orig_gevd, precond=precond, compute_B=compute_B)
 
         if P.shape != Q.shape or not can_use_small_cpu_gevd(P):
-            return orig_gevd(P, Q, precond=precond, compute_B=compute_B)
+            gevd = cpu_gevd if P.device.type == "cpu" else orig_gevd
+            return gevd(P, Q, precond=precond, compute_B=compute_B)
 
         P_sym = ensure_sym(P)
         Q_sym = ensure_sym(Q)
@@ -485,7 +515,7 @@ def _install_small_cholesky_hooks(gevd_mod: Any, *, broadcast_gevd: bool = True)
             P_work, Q_work = P_sym, Q_sym
 
         L, C = small_gevd_reduce(P_work, Q_work)
-        lam, U = torch.linalg.eigh(C)
+        lam, U = eigh(C)
         A = (L @ U).mT
         if precond:
             A = A * d_inv.unsqueeze(-2)
@@ -531,13 +561,14 @@ def _install_small_cholesky_hooks(gevd_mod: Any, *, broadcast_gevd: bool = True)
                 C = ensure_sym(Linv_u @ Q_work @ Linv_u.mT)
                 if hpu_path and C.ndim > 3:
                     return torch.linalg.eigvalsh(C.reshape(-1, n, n)).reshape(*C.shape[:-2], n)
-                return torch.linalg.eigvalsh(C)
+                return eigvalsh(C)
 
         if is_hpu_tensor(P):
             return hpu_gevd_eigvals_3d(P, Q, orig_gevd_eigvals, precond=precond)
 
         if P.shape != Q.shape or not can_use_small_cpu_gevd(P):
-            return orig_gevd_eigvals(P, Q, precond=precond)
+            gevd_eigvals = cpu_gevd_eigvals if P.device.type == "cpu" else orig_gevd_eigvals
+            return gevd_eigvals(P, Q, precond=precond)
 
         P_sym = ensure_sym(P)
         Q_sym = ensure_sym(Q)
@@ -550,10 +581,25 @@ def _install_small_cholesky_hooks(gevd_mod: Any, *, broadcast_gevd: bool = True)
             P_work, Q_work = P_sym, Q_sym
 
         _, C = small_gevd_reduce(P_work, Q_work)
-        return torch.linalg.eigvalsh(C)
+        return eigvalsh(C)
 
     _patch_attr(gevd_mod, "_gevd", _fast_gevd)
     _patch_attr(gevd_mod, "_gevd_eigvals", _fast_gevd_eigvals)
+
+
+def _install_parallel_evd_hook(autograd_mod: Any) -> None:
+    """Split the eigensolver of ``modeig_forward`` (ReEig, LogEig, ...) across threads."""
+    orig_forward = autograd_mod.modeig_forward
+
+    def _parallel_modeig_forward(X, applied_fct, *args):
+        if _chunks(X) < 2:
+            return orig_forward(X, applied_fct, *args)
+        s, U = batched_eigh(X)
+        s_modified = applied_fct(s, *args)
+        output = (U * s_modified.to(dtype=X.dtype).unsqueeze(-2)) @ U.mT
+        return output, s, U, s_modified
+
+    _patch_all_spd_learn_refs(orig_forward, _parallel_modeig_forward, "modeig_forward")
 
 
 def _is_unit_power(power: Any) -> bool:
@@ -978,6 +1024,7 @@ def enable(
     fused_gevd_backward: bool = True,
     small_cholesky: bool = True,
     broadcast_gevd: bool = True,
+    parallel_eigh: bool = True,
     sym_ops: bool = True,
     attention_ops: bool = True,
     hpu_ops_integration: bool = True,
@@ -1029,12 +1076,18 @@ def enable(
             _install_gevd_backward_hooks(sl_gevd)
             _ACTIVE_HOOKS.append("fused_gevd_backward")
 
-        if small_cholesky or broadcast_gevd:
-            _install_small_cholesky_hooks(sl_gevd, broadcast_gevd=broadcast_gevd)
+        if small_cholesky or broadcast_gevd or parallel_eigh:
+            _install_small_cholesky_hooks(
+                sl_gevd, broadcast_gevd=broadcast_gevd, parallel_eigh=parallel_eigh
+            )
             if small_cholesky:
                 _ACTIVE_HOOKS.append("small_cholesky")
             if broadcast_gevd:
                 _ACTIVE_HOOKS.append("broadcast_gevd")
+
+        if parallel_eigh:
+            _install_parallel_evd_hook(sl_autograd)
+            _ACTIVE_HOOKS.append("parallel_eigh")
 
         if sym_ops:
             _patch_all_spd_learn_refs(_ORIG_ENSURE_SYM, ensure_sym, "ensure_sym")
@@ -1055,6 +1108,7 @@ def enable(
             fused_gevd_backward=fused_gevd_backward,
             small_cholesky=small_cholesky,
             broadcast_gevd=broadcast_gevd,
+            parallel_eigh=parallel_eigh,
             sym_ops=sym_ops,
             attention_ops=attention_ops,
             hpu_ops_integration=hpu_ops_integration,

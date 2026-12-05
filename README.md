@@ -16,6 +16,7 @@ The kernels implement the generalized-eigenvalue backpropagation rules of Conged
 | `sym_to_upper` / `vec_to_sym` (`LogEig`/`ExpEig`) | Zero-index 1-pass | Native Metal (`fp32`) | Triton (`fp32/64`) | Zero-scatter cached 1-D `index_select` |
 | `ensure_sym` (`0.5 * (X + X^T)`) | 1-pass (`fp32/64`) | Native Metal (`fp32`) | PyTorch ATen *(faster launch)* | Autocast-guarded TPC |
 | Shared-`P` & 4D/5D Token GEVD (`GyroAtt`/`GBWAtt`) | Zero-stride GEMM + unblocked `n<=32` | Zero-stride GEMM + MPS BLAS | Zero-stride GEMM + cuSOLVER | 3-D `[N,n,n]` flatten + `hpu_ops` TPC |
+| Batch-parallel `eigh` / `eigvalsh` (GEVD + `ReEig`/`LogEig` forward) | Thread pool over the batch (`fp32/64`) | — | — | — |
 
 Unsupported devices/dtypes (`bf16`, `fp16`, complex, `torch.compile`) fall back cleanly to `spd_learn`'s pure-PyTorch implementations.
 
@@ -110,7 +111,16 @@ End-to-end MPS: `SPDNet (B=64, C=22)` training step **1.13×** (`4.235→3.733 m
 
 - **Standalone Loewner `(32, 64)`:** `loewner_inv_sqrt` **15.32×**, `loewner_sqrt` **7.51×**, `loewner_log` **3.34×**, `loewner_exp` **2.02×**, `loewner_power` **1.95×**.
 - **Small 2-D CPU GEVD forward + backward:** `(8, 8)` **2.74×–3.25×** (`177→54 µs`), `(16, 16)` **2.08×–2.59×**, `(32, 32)` **1.67×–1.84×**.
-- **Batched CPU GEVD forward + backward:** **1.06×–1.15×** end-to-end (`eigh` is ~68% of total time).
+- **Batched CPU GEVD forward + backward, fused kernels only (`parallel_eigh=False`):** **1.06×–1.15×** end-to-end, because serial `eigh` is ~68% of total time.
+- **Batch-parallel `eigh` (default on CPU):** PyTorch factorizes a CPU batch one matrix at a time; `spd-ops` splits the batch across the intra-op threads. Standalone `eigh`: `(64, 22)` **3.1×**, `(32, 64)` **5.6×**, `(16, 128)` **5.8×**, with results bit-identical to `torch.linalg.eigh` on this machine. Batches below `batch × n² = 8000` (for example `(16, 8)`) stay serial.
+
+| Shape `(B, n)` | `log_map` | `transport` | `airm_distance` | `matrix_log` (EVD) | vs fused kernels only |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `(64, 22)` | **1.77×** (`1.81→1.02 ms`) | **1.63×** (`1.76→1.08 ms`) | **1.99×** (`1.37→0.69 ms`) | **2.22×** (`1.35→0.61 ms`) | `1.5×–2.2×` |
+| `(32, 64)` | **3.30×** (`6.94→2.10 ms`) | **2.69×** (`6.59→2.45 ms`) | **2.89×** (`5.52→1.91 ms`) | **4.11×** (`5.49→1.34 ms`) | `2.5×–4.0×` |
+| `(16, 128)` | **2.93×** (`10.82→3.70 ms`) | **2.87×** (`10.53→3.67 ms`) | **3.42×** (`9.16→2.68 ms`) | **3.94×** (`9.01→2.29 ms`) | `2.6×–3.9×` |
+
+Forward + backward, `float32`, pure PyTorch → `spd_ops.enable()`, median of 30 timed iterations. `SPDNet` training step: `(B=64, C=22)` **2.07×** (`3.20→1.55 ms`), `(B=32, C=64)` **3.95×** (`12.20→3.09 ms`). Reproduce the standalone numbers with `python benchmarks/bench_parallel_eigh.py`; disable with `spd_ops.enable(parallel_eigh=False)`.
 
 ### 4. Intel Gaudi HPU & Trace-Unlocked Riemannian Self-Attention (`GBWAtt` & `GyroAtt`)
 
