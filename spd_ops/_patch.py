@@ -1038,9 +1038,9 @@ def enable(
     global _ENABLED, _HPU_OPS_UNDO
 
     if parallel_eigh is None:
-        # Measured faster only on Apple Accelerate. With MKL on Linux the LAPACK
-        # calls already use the cores and a second level of threads slows them
-        # down (0.65x-0.94x on GitHub's 2-core runners), so it is opt-in there.
+        # Measured faster only on Apple Accelerate. On Linux CI (2-core runners)
+        # it was slower for n >= 32 (0.65x-0.94x), probably because the LAPACK
+        # build threads internally, so it is opt-in there.
         parallel_eigh = sys.platform == "darwin"
 
     with _LOCK:

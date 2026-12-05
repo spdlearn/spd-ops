@@ -122,7 +122,7 @@ End-to-end MPS: `SPDNet (B=64, C=22)` training step **1.13×** (`4.235→3.733 m
 
 Forward + backward, `float32`, pure PyTorch → `spd_ops.enable()`, median of 30 timed iterations. `SPDNet` training step: `(B=64, C=22)` **2.07×** (`3.20→1.55 ms`), `(B=32, C=64)` **3.95×** (`12.20→3.09 ms`). Reproduce the standalone numbers with `python benchmarks/bench_parallel_eigh.py`; disable with `spd_ops.enable(parallel_eigh=False)`.
 
-On Linux with MKL the same hook is **slower** for `n ≥ 32` (standalone `eigh` `0.65×–0.94×` on GitHub's 2-core Ubuntu runners, `1.6×` only at `(64, 22)`), because MKL already threads inside each call. It is therefore off by default there; run the benchmark script on your machine before passing `parallel_eigh=True`.
+On Linux the same hook was **slower** for `n ≥ 32` (standalone `eigh` `0.65×–0.94×` on GitHub's 2-core Ubuntu runners, `1.6×` only at `(64, 22)`), probably because that LAPACK build threads internally (cause not confirmed). It is therefore off by default there; run the benchmark script on your machine before passing `parallel_eigh=True`.
 
 ### 4. Intel Gaudi HPU & Trace-Unlocked Riemannian Self-Attention (`GBWAtt` & `GyroAtt`)
 
