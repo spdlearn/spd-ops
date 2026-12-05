@@ -918,3 +918,84 @@ def test_attention_hooks_gbwatt_gyroatt_symatt_parity_and_gradients():
     with spd_ops.enabled():
         with pytest.raises(ValueError):
             gbw_mod.gbw_chart(bad, eye, 1.0, check_spd=True)
+
+
+# ---------------------------------------------------------------------------
+# 9. Batch-parallel CPU eigh
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_batched_eigh_matches_torch_and_falls_back(dtype):
+    from spd_ops import _parallel
+
+    tol = {"rtol": 1e-4, "atol": 1e-4} if dtype == torch.float32 else {"rtol": 1e-11, "atol": 1e-11}
+    C = _rand_spd(2, 40, 16, 16, dtype=dtype, seed=90)  # 4-D batch, above MIN_WORK
+    assert _parallel._chunks(C) == min(torch.get_num_threads(), 80)
+    lam_ref, U_ref = torch.linalg.eigh(C)
+    lam, U = _parallel.batched_eigh(C)
+    assert lam.shape == lam_ref.shape and U.shape == U_ref.shape
+    torch.testing.assert_close(lam, lam_ref, **tol)
+    torch.testing.assert_close(U @ (lam.unsqueeze(-1) * U.mT), C, **tol)
+    torch.testing.assert_close(_parallel.batched_eigvalsh(C), lam_ref, **tol)
+
+    # Below the work threshold, single matrices, and tracked inputs stay serial.
+    assert _parallel._chunks(C[0, :4]) == 1
+    assert _parallel._chunks(C[0, 0]) == 1
+    C_grad = C.clone().requires_grad_(True)
+    assert _parallel._chunks(C_grad) == 1
+    lam_g, _ = _parallel.batched_eigh(C_grad)
+    assert lam_g.requires_grad
+
+    # Untracked call on a tensor that requires grad: parallel, and nothing is recorded.
+    with torch.no_grad():
+        assert _parallel._chunks(C_grad) > 1 or torch.get_num_threads() == 1
+        lam_ng, U_ng = _parallel.batched_eigh(C_grad)
+    assert not lam_ng.requires_grad and not U_ng.requires_grad
+    torch.testing.assert_close(lam_ng, lam_ref, **tol)
+
+
+def test_batched_eigh_pool_is_rebuilt_after_fork(monkeypatch):
+    from spd_ops import _parallel
+
+    pool = _parallel._pool(2)
+    assert _parallel._pool(2) is pool
+    # A forked child sees the parent's pool object but none of its threads.
+    monkeypatch.setattr(_parallel, "_POOL_KEY", (-1, _parallel._POOL_KEY[1]))
+    assert _parallel._pool(2) is not pool
+
+
+def test_parallel_eigh_hook_parity_and_reversibility():
+    orig_forward = sl_func.autograd.modeig_forward
+    P = _rand_spd(64, 22, 22, seed=91)
+    Q = _rand_spd(64, 22, 22, seed=92)
+
+    def run():
+        p, q = P.clone().requires_grad_(True), Q.clone().requires_grad_(True)
+        y = (
+            sl_func.log_map_airm(p, q)
+            + sl_func.parallel_transport_airm(q, p, q)
+            + sl_func.matrix_log.apply(q)
+        )
+        d = sl_func.airm_distance(p, q, precond=True)
+        (y.sum() + d.sum()).backward()
+        return y.detach(), d.detach(), p.grad, q.grad
+
+    with spd_ops.enabled(parallel_eigh=False):
+        assert "parallel_eigh" not in spd_ops.status()["hooks"]
+        ref = run()
+    import sys
+
+    with spd_ops.enabled():  # default: on for Apple Accelerate, opt-in elsewhere
+        assert ("parallel_eigh" in spd_ops.status()["hooks"]) == (sys.platform == "darwin")
+    with spd_ops.enabled(parallel_eigh=True):
+        assert "parallel_eigh" in spd_ops.status()["hooks"]
+        assert sl_func.autograd.modeig_forward is not orig_forward
+        out = run()
+        with torch.no_grad():
+            d_ng = sl_func.airm_distance(P, Q)  # eigenvalue-only path
+    assert sl_func.autograd.modeig_forward is orig_forward
+
+    for a, b in zip(out, ref):
+        torch.testing.assert_close(a, b, rtol=1e-10, atol=1e-11)
+    torch.testing.assert_close(d_ng, sl_func.airm_distance(P, Q), rtol=1e-12, atol=1e-12)

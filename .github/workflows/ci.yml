@@ -35,3 +35,5 @@ jobs:
           pip install -e ".[tests]"
       - name: Run spd-ops test suite
         run: pytest tests/test_spd_ops.py -v
+      - name: Report batch-parallel eigh speedup (informational)
+        run: python benchmarks/bench_parallel_eigh.py
