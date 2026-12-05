@@ -35,7 +35,6 @@ import torch
 import spd_ops
 import spd_learn.functional as F
 import spd_learn.functional.core as C
-import spd_learn.functional.gevd as sl_gevd
 import spd_learn.functional.loewner as L
 
 from spd_learn.models import SPDNet
@@ -53,6 +52,8 @@ def _sync(device: str) -> None:
         torch.cuda.synchronize()
     elif device == "mps":
         torch.mps.synchronize()
+    elif device == "hpu":
+        torch.hpu.synchronize()
 
 
 def _bench(
@@ -180,18 +181,18 @@ def exp1_numerical_stability(device: str) -> Dict[str, Any]:
         P64 = D @ P64 @ D
         Q64 = D @ Q64 @ D
         # Reference in fp64 with Jacobi preconditioning
-        ref_dist = float(sl_gevd.gevd_airm_distance(P64, Q64, precond=True).item())
+        ref_dist = float(F.airm_distance(P64, Q64, precond=True).item())
 
         P_d = P64.to(device=device, dtype=dtype)
         Q_d = Q64.to(device=device, dtype=dtype)
         with spd_ops.enabled():
             try:
-                d_nopre = float(sl_gevd.gevd_airm_distance(P_d, Q_d, precond=False).item())
+                d_nopre = float(F.airm_distance(P_d, Q_d, precond=False).item())
                 err_nopre = abs(d_nopre - ref_dist) / max(ref_dist, 1e-30)
             except Exception:
                 err_nopre = float("nan")
             try:
-                d_pre = float(sl_gevd.gevd_airm_distance(P_d, Q_d, precond=True).item())
+                d_pre = float(F.airm_distance(P_d, Q_d, precond=True).item())
                 err_pre = abs(d_pre - ref_dist) / max(ref_dist, 1e-30)
             except Exception:
                 err_pre = float("nan")
@@ -675,7 +676,7 @@ def exp6_torch_compile(device: str) -> List[Dict[str, Any]]:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run spd-ops experimentation suite")
-    parser.add_argument("--device", choices=["cpu", "mps", "cuda"], default="cpu")
+    parser.add_argument("--device", choices=["cpu", "mps", "cuda", "hpu"], default="cpu")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
 
@@ -686,6 +687,11 @@ def main() -> None:
     elif dev == "mps":
         assert torch.backends.mps.is_available(), "MPS requested but unavailable"
         hw = f"Apple Silicon MPS ({platform.machine()})"
+    elif dev == "hpu":
+        assert getattr(torch, "hpu", None) is not None and torch.hpu.is_available(), (
+            "HPU requested but unavailable"
+        )
+        hw = f"Intel Gaudi HPU ({getattr(torch.hpu, 'get_device_name', lambda: 'Gaudi')()})"
     else:
         hw = f"CPU ({platform.processor() or platform.machine()}, {torch.get_num_threads()} threads)"
 

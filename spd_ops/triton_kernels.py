@@ -3,7 +3,9 @@
 """Fused Triton GPU kernels for Loewner matrices and Proposition 2/3 Hadamard pullbacks.
 
 Implements Appendix E.1 and Propositions 2 & 3 of Congedo, Bhatia & Bouchard
-(TMLR 12/2026) and ``ChainRulesSPD.jl``. Imports gracefully when Triton is
+(TMLR 12/2026) and ``ChainRulesSPD.jl``. Exploits upper-triangular block symmetry
+(`ti > tj` tile pruning + mirrored transpose stores) and diagonal-tile 1D
+transcendental deduplication (`ti == tj`). Imports gracefully when Triton is
 unavailable (e.g. macOS / CPU-only installs).
 """
 
@@ -183,18 +185,16 @@ if TRITON_AVAILABLE:
         HAS_SCALAR_EXP: tl.constexpr,
         BLOCK: tl.constexpr,
     ):
-        b = tl.program_id(0)
         ti = tl.program_id(1)
         tj = tl.program_id(2)
+        if ti > tj:
+            return
+        b = tl.program_id(0)
 
         offs_i = ti * BLOCK + tl.arange(0, BLOCK)
-        offs_j = tj * BLOCK + tl.arange(0, BLOCK)
         mask_i = offs_i < n
-        mask_j = offs_j < n
-
         sb = s_ptr + b * n
         a = tl.load(sb + offs_i, mask=mask_i, other=1.0)
-        bv = tl.load(sb + offs_j, mask=mask_j, other=1.0)
         thresh = _unpack_thresh(thresh_lo, thresh_hi, a.dtype) if HAS_THRESH else tl.full((), 0.0, a.dtype)
 
         if OP == 4:
@@ -206,12 +206,27 @@ if TRITON_AVAILABLE:
             p = tl.full((), 0.0, a.dtype)
 
         fa = _precompute_1d(a, p, thresh, OP, HAS_THRESH)
-        fb = _precompute_1d(bv, p, thresh, OP, HAS_THRESH)
+        if ti == tj:
+            bv = a
+            fb = fa
+            offs_j = offs_i
+            mask_j = mask_i
+        else:
+            offs_j = tj * BLOCK + tl.arange(0, BLOCK)
+            mask_j = offs_j < n
+            bv = tl.load(sb + offs_j, mask=mask_j, other=1.0)
+            fb = _precompute_1d(bv, p, thresh, OP, HAS_THRESH)
+
         K = _divided_diff_tile(a, bv, fa, fb, p, thresh, OP, HAS_THRESH)
 
         kb = k_ptr + b * n * n
         out_offs = offs_i[:, None] * n + offs_j[None, :]
-        tl.store(kb + out_offs, K, mask=mask_i[:, None] & mask_j[None, :])
+        mask_2d = mask_i[:, None] & mask_j[None, :]
+        tl.store(kb + out_offs, K, mask=mask_2d)
+        if ti < tj:
+            out_offs_t = offs_j[:, None] * n + offs_i[None, :]
+            mask_2d_t = mask_j[:, None] & mask_i[None, :]
+            tl.store(kb + out_offs_t, tl.trans(K), mask=mask_2d_t)
 
     @triton.jit
     def _loewner_phi_hadamard_kernel(
@@ -234,22 +249,18 @@ if TRITON_AVAILABLE:
         NEED_P: tl.constexpr,
         BLOCK: tl.constexpr,
     ):
-        b = tl.program_id(0)
         ti = tl.program_id(1)
         tj = tl.program_id(2)
+        if ti > tj:
+            return
+        b = tl.program_id(0)
 
         offs_i = ti * BLOCK + tl.arange(0, BLOCK)
-        offs_j = tj * BLOCK + tl.arange(0, BLOCK)
         mask_i = offs_i < n
-        mask_j = offs_j < n
-        mask_2d = mask_i[:, None] & mask_j[None, :]
-
         lb = lam_ptr + b * n
         fb = flam_ptr + b * n
         a = tl.load(lb + offs_i, mask=mask_i, other=1.0)
-        bv = tl.load(lb + offs_j, mask=mask_j, other=1.0)
         fi = tl.load(fb + offs_i, mask=mask_i, other=1.0)
-        fj = tl.load(fb + offs_j, mask=mask_j, other=1.0)
         thresh = _unpack_thresh(thresh_lo, thresh_hi, a.dtype) if HAS_THRESH else tl.full((), 0.0, a.dtype)
 
         if OP == 4:
@@ -260,20 +271,34 @@ if TRITON_AVAILABLE:
         else:
             p = tl.full((), 0.0, a.dtype)
 
-        if OP == 3:
-            fpa = _precompute_1d(a, p, thresh, OP, HAS_THRESH)
-            fpb = _precompute_1d(bv, p, thresh, OP, HAS_THRESH)
+        fpa = _precompute_1d(a, p, thresh, OP, HAS_THRESH) if OP == 3 else fi
+        if ti == tj:
+            offs_j = offs_i
+            mask_j = mask_i
+            bv = a
+            fj = fi
+            fpb = fpa
         else:
-            fpa = fi
-            fpb = fj
+            offs_j = tj * BLOCK + tl.arange(0, BLOCK)
+            mask_j = offs_j < n
+            bv = tl.load(lb + offs_j, mask=mask_j, other=1.0)
+            fj = tl.load(fb + offs_j, mask=mask_j, other=1.0)
+            fpb = _precompute_1d(bv, p, thresh, OP, HAS_THRESH) if OP == 3 else fj
 
+        mask_2d = mask_i[:, None] & mask_j[None, :]
         K = _divided_diff_tile(a, bv, fpa, fpb, p, thresh, OP, HAS_THRESH)
 
-        mat_offs = b * n * n + offs_i[:, None] * n + offs_j[None, :]
+        base = b * n * n
+        mat_offs = base + offs_i[:, None] * n + offs_j[None, :]
         J = tl.load(j_ptr + mat_offs, mask=mask_2d, other=0.0)
 
         if NEED_Q:
-            tl.store(kj_ptr + mat_offs, K * J, mask=mask_2d)
+            KJ = K * J
+            tl.store(kj_ptr + mat_offs, KJ, mask=mask_2d)
+            if ti < tj:
+                mat_offs_t = base + offs_j[:, None] * n + offs_i[None, :]
+                mask_2d_t = mask_j[:, None] & mask_i[None, :]
+                tl.store(kj_ptr + mat_offs_t, tl.trans(KJ), mask=mask_2d_t)
 
         if NEED_P:
             Z_gen = 0.5 * ((fi[:, None] + fj[None, :]) - (a[:, None] + bv[None, :]) * K)
@@ -286,7 +311,12 @@ if TRITON_AVAILABLE:
                     Z = Z_exact
             else:
                 Z = Z_gen
-            tl.store(zj_ptr + mat_offs, Z * J, mask=mask_2d)
+            ZJ = Z * J
+            tl.store(zj_ptr + mat_offs, ZJ, mask=mask_2d)
+            if ti < tj:
+                mat_offs_t = base + offs_j[:, None] * n + offs_i[None, :]
+                mask_2d_t = mask_j[:, None] & mask_i[None, :]
+                tl.store(zj_ptr + mat_offs_t, tl.trans(ZJ), mask=mask_2d_t)
 
     @triton.jit
     def _loewner_psi_hadamard_kernel(
@@ -309,22 +339,18 @@ if TRITON_AVAILABLE:
         NEED_P: tl.constexpr,
         BLOCK: tl.constexpr,
     ):
-        b = tl.program_id(0)
         ti = tl.program_id(1)
         tj = tl.program_id(2)
+        if ti > tj:
+            return
+        b = tl.program_id(0)
 
         offs_i = ti * BLOCK + tl.arange(0, BLOCK)
-        offs_j = tj * BLOCK + tl.arange(0, BLOCK)
         mask_i = offs_i < n
-        mask_j = offs_j < n
-        mask_2d = mask_i[:, None] & mask_j[None, :]
-
         lb = lam_ptr + b * n
         fb = flam_ptr + b * n
         a = tl.load(lb + offs_i, mask=mask_i, other=1.0)
-        bv = tl.load(lb + offs_j, mask=mask_j, other=1.0)
         fi = tl.load(fb + offs_i, mask=mask_i, other=1.0)
-        fj = tl.load(fb + offs_j, mask=mask_j, other=1.0)
         thresh = _unpack_thresh(thresh_lo, thresh_hi, a.dtype) if HAS_THRESH else tl.full((), 0.0, a.dtype)
 
         if OP == 4:
@@ -335,13 +361,21 @@ if TRITON_AVAILABLE:
         else:
             p = tl.full((), 0.0, a.dtype)
 
-        if OP == 3:
-            fpa = _precompute_1d(a, p, thresh, OP, HAS_THRESH)
-            fpb = _precompute_1d(bv, p, thresh, OP, HAS_THRESH)
+        fpa = _precompute_1d(a, p, thresh, OP, HAS_THRESH) if OP == 3 else fi
+        if ti == tj:
+            offs_j = offs_i
+            mask_j = mask_i
+            bv = a
+            fj = fi
+            fpb = fpa
         else:
-            fpa = fi
-            fpb = fj
+            offs_j = tj * BLOCK + tl.arange(0, BLOCK)
+            mask_j = offs_j < n
+            bv = tl.load(lb + offs_j, mask=mask_j, other=1.0)
+            fj = tl.load(fb + offs_j, mask=mask_j, other=1.0)
+            fpb = _precompute_1d(bv, p, thresh, OP, HAS_THRESH) if OP == 3 else fj
 
+        mask_2d = mask_i[:, None] & mask_j[None, :]
         K = _divided_diff_tile(a, bv, fpa, fpb, p, thresh, OP, HAS_THRESH)
 
         base = b * n * n
@@ -353,6 +387,10 @@ if TRITON_AVAILABLE:
         H = K * (0.5 * (J_ij + J_ji))
         if NEED_Q:
             tl.store(h_ptr + offs_ij, H, mask=mask_2d)
+            if ti < tj:
+                offs_t = base + offs_j[:, None] * n + offs_i[None, :]
+                mask_t = mask_j[:, None] & mask_i[None, :]
+                tl.store(h_ptr + offs_t, tl.trans(H), mask=mask_t)
 
         if NEED_P:
             W = (
@@ -360,6 +398,10 @@ if TRITON_AVAILABLE:
                 - 0.5 * H * (a[:, None] + bv[None, :])
             )
             tl.store(w_ptr + offs_ij, W, mask=mask_2d)
+            if ti < tj:
+                offs_t = base + offs_j[:, None] * n + offs_i[None, :]
+                mask_t = mask_j[:, None] & mask_i[None, :]
+                tl.store(w_ptr + offs_t, tl.trans(W), mask=mask_t)
 
     @triton.jit
     def _loewner_generic_kernel(
@@ -374,24 +416,33 @@ if TRITON_AVAILABLE:
         FUSE_G: tl.constexpr,
         BLOCK: tl.constexpr,
     ):
-        b = tl.program_id(0)
         ti = tl.program_id(1)
         tj = tl.program_id(2)
+        if (not FUSE_G) and (ti > tj):
+            return
+        b = tl.program_id(0)
 
         offs_i = ti * BLOCK + tl.arange(0, BLOCK)
-        offs_j = tj * BLOCK + tl.arange(0, BLOCK)
         mask_i = offs_i < n
-        mask_j = offs_j < n
-        mask_2d = mask_i[:, None] & mask_j[None, :]
-
         base = b * n
         a = tl.load(s_ptr + base + offs_i, mask=mask_i, other=0.0)
-        bv = tl.load(s_ptr + base + offs_j, mask=mask_j, other=0.0)
         fa = tl.load(f_ptr + base + offs_i, mask=mask_i, other=0.0)
-        fb = tl.load(f_ptr + base + offs_j, mask=mask_j, other=0.0)
         dfa = tl.load(df_ptr + base + offs_i, mask=mask_i, other=0.0)
-        dfb = tl.load(df_ptr + base + offs_j, mask=mask_j, other=0.0)
 
+        if ti == tj:
+            offs_j = offs_i
+            mask_j = mask_i
+            bv = a
+            fb = fa
+            dfb = dfa
+        else:
+            offs_j = tj * BLOCK + tl.arange(0, BLOCK)
+            mask_j = offs_j < n
+            bv = tl.load(s_ptr + base + offs_j, mask=mask_j, other=0.0)
+            fb = tl.load(f_ptr + base + offs_j, mask=mask_j, other=0.0)
+            dfb = tl.load(df_ptr + base + offs_j, mask=mask_j, other=0.0)
+
+        mask_2d = mask_i[:, None] & mask_j[None, :]
         eps = _unpack_thresh(eps_lo, eps_hi, a.dtype)
         one = tl.full((), 1.0, a.dtype)
         den = a[:, None] - bv[None, :]
@@ -404,12 +455,17 @@ if TRITON_AVAILABLE:
             (fa[:, None] - fb[None, :]) / safe_den,
         )
 
-        mat_offs = b * n * n + offs_i[:, None] * n + offs_j[None, :]
+        mat_base = b * n * n
+        mat_offs = mat_base + offs_i[:, None] * n + offs_j[None, :]
         if FUSE_G:
             G = tl.load(g_ptr + mat_offs, mask=mask_2d, other=0.0)
             tl.store(out_ptr + mat_offs, K * G, mask=mask_2d)
         else:
             tl.store(out_ptr + mat_offs, K, mask=mask_2d)
+            if ti < tj:
+                mat_offs_t = mat_base + offs_j[:, None] * n + offs_i[None, :]
+                mask_2d_t = mask_j[:, None] & mask_i[None, :]
+                tl.store(out_ptr + mat_offs_t, tl.trans(K), mask=mask_2d_t)
 
     @triton.jit
     def _loewner_hadamard_kernel(
@@ -433,14 +489,9 @@ if TRITON_AVAILABLE:
         tj = tl.program_id(2)
 
         offs_i = ti * BLOCK + tl.arange(0, BLOCK)
-        offs_j = tj * BLOCK + tl.arange(0, BLOCK)
         mask_i = offs_i < n
-        mask_j = offs_j < n
-        mask_2d = mask_i[:, None] & mask_j[None, :]
-
         sb = s_ptr + b * n
         a = tl.load(sb + offs_i, mask=mask_i, other=1.0)
-        bv = tl.load(sb + offs_j, mask=mask_j, other=1.0)
         thresh = _unpack_thresh(thresh_lo, thresh_hi, a.dtype) if HAS_THRESH else tl.full((), 0.0, a.dtype)
 
         if OP == 4:
@@ -452,7 +503,18 @@ if TRITON_AVAILABLE:
             p = tl.full((), 0.0, a.dtype)
 
         fa = _precompute_1d(a, p, thresh, OP, HAS_THRESH)
-        fb = _precompute_1d(bv, p, thresh, OP, HAS_THRESH)
+        if ti == tj:
+            offs_j = offs_i
+            mask_j = mask_i
+            bv = a
+            fb = fa
+        else:
+            offs_j = tj * BLOCK + tl.arange(0, BLOCK)
+            mask_j = offs_j < n
+            bv = tl.load(sb + offs_j, mask=mask_j, other=1.0)
+            fb = _precompute_1d(bv, p, thresh, OP, HAS_THRESH)
+
+        mask_2d = mask_i[:, None] & mask_j[None, :]
         K = _divided_diff_tile(a, bv, fa, fb, p, thresh, OP, HAS_THRESH)
 
         mat_offs = b * n * n + offs_i[:, None] * n + offs_j[None, :]
@@ -474,6 +536,10 @@ if TRITON_AVAILABLE:
         b = tl.program_id(0)
         ti = tl.program_id(1)
         tj = tl.program_id(2)
+        if UPPER and (ti > tj):
+            return
+        if (not UPPER) and (ti < tj):
+            return
 
         offs_i = ti * BLOCK + tl.arange(0, BLOCK)
         offs_j = tj * BLOCK + tl.arange(0, BLOCK)
@@ -568,6 +634,10 @@ if TRITON_AVAILABLE:
         b = tl.program_id(0)
         ti = tl.program_id(1)
         tj = tl.program_id(2)
+        if UPPER and (ti > tj):
+            return
+        if (not UPPER) and (ti < tj):
+            return
 
         offs_i = ti * BLOCK + tl.arange(0, BLOCK)
         offs_j = tj * BLOCK + tl.arange(0, BLOCK)

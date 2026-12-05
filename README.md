@@ -1,21 +1,21 @@
 # `spd-ops`
 
-Optional fused **CPU (C++/OpenMP)**, **Apple Silicon GPU (Metal/MPS)**, and **NVIDIA/AMD GPU (Triton)** kernels for [`spd_learn`](https://github.com/spdlearn/spd_learn), following the reversible runtime plug-in pattern (`import spd_ops; spd_ops.enable()`).
+Optional fused **CPU (C++/OpenMP)**, **Apple Silicon GPU (Metal/MPS)**, **NVIDIA/AMD GPU (Triton)**, and **Intel Gaudi HPU (SynapseAI + [`hpu-ops`](https://github.com/bruAristimunha/hpu-ops))** kernels for [`spd_learn`](https://github.com/spdlearn/spd_learn), following the reversible runtime plug-in pattern (`import spd_ops; spd_ops.enable()`).
 
-`spd_learn` stays 100% pure PyTorch. Enabling `spd-ops` accelerates Loewner matrices, fused EVD/GEVD pullbacks, triangular vectorization (`LogEig`/`ExpEig`), and small-matrix CPU Cholesky across all three backends.
+`spd_learn` stays 100% pure PyTorch. Enabling `spd-ops` accelerates Loewner matrices, fused EVD/GEVD pullbacks, triangular vectorization (`LogEig`/`ExpEig`), Shared-`P` broadcast GEVD, `O(T + S)` Riemannian Self-Attention (`GyroAtt`/`GBWAtt`), and small-matrix CPU Cholesky across all four backends:
 
 The kernels implement the generalized-eigenvalue backpropagation rules of Congedo, Bhatia & Bouchard [[1]](#references): the closed-form pullbacks of the congruence map `φ(f, P, Q) = P f(P⁻¹Q)` (Proposition 2) and of the transport map `ψ(f, P, Q) = f(P⁻¹Q)` (Proposition 3), together with the cancellation-free Loewner matrices and Jacobi preconditioning of Appendix E, as in the Julia reference implementation `ChainRulesSPD.jl` [[2]](#references).
 
-| Kernel / Hook | CPU (C++/OpenMP) | Apple MPS (Metal MSL) | NVIDIA/AMD GPU (Triton) |
-| --- | :---: | :---: | :---: |
-| `loewner_{exp,log,sqrt,inv_sqrt,power}` | SIMD + OpenMP (`fp32/64`) | Native Metal (`fp32`) | Triton (`fp32/64`) |
-| `loewner_generic` (`ReEig`, `softplus`, …) | OpenMP (`fp32/64`) | Native Metal (`fp32`) | Triton (`fp32/64`) |
-| `loewner_hadamard` (fused EVD `K * G`) | 1-pass (`fp32/64`) | Native Metal (`fp32`) | Triton (`fp32/64`) |
-| `loewner_phi_hadamard` (Prop. 2 of [[1]](#references), AIRM bwd) | 1-pass (`fp32/64`) | Native Metal (`fp32`) | Triton (`fp32/64`) |
-| `loewner_psi_hadamard` (Prop. 3 of [[1]](#references), PT bwd) | 1-pass (`fp32/64`) | Native Metal (`fp32`) | Triton (`fp32/64`) |
-| `sym_to_upper` / `vec_to_sym` (`LogEig`/`ExpEig`) | Zero-index 1-pass | Native Metal (`fp32`) | Triton (`fp32/64`) |
-| `ensure_sym` (`0.5 * (X + X^T)`) | 1-pass (`fp32/64`) | Native Metal (`fp32`) | PyTorch ATen *(faster launch)* |
-| `small_gevd_reduce` / `small_solve_lt` | Unblocked (`n<=32, B<=4`) | MPS BLAS | cuBLAS / cuSOLVER |
+| Kernel / Hook | CPU (C++/OpenMP) | Apple MPS (Metal MSL) | NVIDIA/AMD GPU (Triton) | Intel Gaudi HPU (SynapseAI) |
+| --- | :---: | :---: | :---: | :---: |
+| `loewner_{exp,log,sqrt,inv_sqrt,power}` | SIMD + OpenMP (`fp32/64`) | Native Metal (`fp32`) | Triton (`fp32/64`) | Fused `hpu_backend` + `bf16` guard |
+| `loewner_generic` (`ReEig`, `softplus`, …) | OpenMP (`fp32/64`) | Native Metal (`fp32`) | Triton (`fp32/64`) | Fused `hpu_backend` + `bf16` guard |
+| `loewner_hadamard` (fused EVD `K * G`) | 1-pass (`fp32/64`) | Native Metal (`fp32`) | Triton (`fp32/64`) | 1-recipe TPC (`0` `K` HBM alloc) |
+| `loewner_phi_hadamard` (Prop. 2 of [[1]](#references), AIRM bwd) | 1-pass (`fp32/64`) | Native Metal (`fp32`) | Triton (`fp32/64`) | 1-recipe TPC (`0` `K, Z` HBM alloc) |
+| `loewner_psi_hadamard` (Prop. 3 of [[1]](#references), PT bwd) | 1-pass (`fp32/64`) | Native Metal (`fp32`) | Triton (`fp32/64`) | 1-recipe TPC (`0` `K` HBM alloc) |
+| `sym_to_upper` / `vec_to_sym` (`LogEig`/`ExpEig`) | Zero-index 1-pass | Native Metal (`fp32`) | Triton (`fp32/64`) | Zero-scatter cached 1-D `index_select` |
+| `ensure_sym` (`0.5 * (X + X^T)`) | 1-pass (`fp32/64`) | Native Metal (`fp32`) | PyTorch ATen *(faster launch)* | Autocast-guarded TPC |
+| Shared-`P` & 4D/5D Token GEVD (`GyroAtt`/`GBWAtt`) | Zero-stride GEMM + unblocked `n<=32` | Zero-stride GEMM + MPS BLAS | Zero-stride GEMM + cuSOLVER | 3-D `[N,n,n]` flatten + `hpu_ops` TPC |
 
 Unsupported devices/dtypes (`bf16`, `fp16`, complex, `torch.compile`) fall back cleanly to `spd_learn`'s pure-PyTorch implementations.
 
@@ -111,6 +111,18 @@ End-to-end MPS: `SPDNet (B=64, C=22)` training step **1.13×** (`4.235→3.733 m
 - **Standalone Loewner `(32, 64)`:** `loewner_inv_sqrt` **15.32×**, `loewner_sqrt` **7.51×**, `loewner_log` **3.34×**, `loewner_exp` **2.02×**, `loewner_power` **1.95×**.
 - **Small 2-D CPU GEVD forward + backward:** `(8, 8)` **2.74×–3.25×** (`177→54 µs`), `(16, 16)` **2.08×–2.59×**, `(32, 32)` **1.67×–1.84×**.
 - **Batched CPU GEVD forward + backward:** **1.06×–1.15×** end-to-end (`eigh` is ~68% of total time).
+
+### 4. Intel Gaudi HPU & Trace-Unlocked Riemannian Self-Attention (`GBWAtt` & `GyroAtt`)
+
+- **SynapseAI / `torch.compile` graph purity:** **`0` TorchDynamo graph breaks** (`graph_count = 1`) across Shared-`P` `log_map_airm`, `sym_to_upper` / `vec_to_sym`, `pairwise_airm_distance`, `pairwise_bures_distance`, and `clamped_log_eig`.
+- **Zero-scatter HPU `sym_to_upper` + `vec_to_sym` (fwd + bwd):** eliminates all `9` in-place 2-D `index_put_` / `masked_fill_` scatters and `3` per-step `triu_indices` allocations (`54 → 24` ATen ops, **4.22×** faster on `(64, 22, 22)` and **1.52×** on 4-D tokens `(16, 4, 16, 16, 16)`), while `_no_hpu_autocast` protects close-eigenvalue Loewner math under `bf16` autocast (`4.01e-3 → 6.33e-8` relative error).
+- **3-D flattened Log-Cholesky & Token GEVD on HPU:** reshapes 4-D/5-D token batches to `[N, d, d]`, replaces `left=False` right-triangular solves with transposed `left=True` TPC solves, and removes host `info` syncs (preventing Synapse `synStatus 30` on `LCM` and 5-D attention).
+- **End-to-end Riemannian Self-Attention step speedups (`torch.profiler`, fwd + bwd, `< 1e-11` `fp64` parity):**
+  - `GBWAttention (power=1.0)`: **2.70×** (`510.5 → 189.4 ms`)
+  - `GBWAttention (power=1.5)`: **2.34×** (`494.2 → 210.8 ms`)
+  - `GBWAtt` raw-EEG end-to-end (`Track B`): **2.08×** (`493.0 → 236.8 ms`, plus native `fp32` support on Gaudi HPU & Apple MPS)
+  - `SymSPDAttention` (`PEM` / `BWM` / `LEM` / `AIM`): **2.33×** / **1.85×** / **1.80×** / **1.74×**
+  - `GyroSPDAttention` (`LEM` / `LCM`): **1.35×** / **1.15×**
 
 ## Reproducible Experimentation
 

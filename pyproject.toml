@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "spd-ops"
 version = "0.1.0"
-description = "Optional fused CPU (C++/OpenMP), Apple Metal (MPS), and CUDA/ROCm (Triton) kernels for SPD Learn"
+description = "Optional fused CPU (C++/OpenMP), Apple Metal (MPS), CUDA/ROCm (Triton), and Intel Gaudi HPU kernels for SPD Learn"
 readme = "README.md"
 license = { text = "BSD-3-Clause" }
 authors = [{ name = "Bruno Aristimunha" }]
