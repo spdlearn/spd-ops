@@ -19,6 +19,7 @@ from .hpu_kernels import (
     _no_hpu_autocast,
     cholesky_exp_hpu,
     cholesky_log_hpu,
+    hpu_cholesky,
     hpu_gevd_3d,
     hpu_gevd_eigvals_3d,
     is_hpu_tensor,
@@ -466,14 +467,14 @@ def _install_small_cholesky_hooks(
 
                 if hpu_path and P_u_work.ndim > 3:
                     P_u_3d = P_u_work.reshape(-1, n, n)
-                    L_u_3d = torch.linalg.cholesky(P_u_3d)
+                    L_u_3d = hpu_cholesky(P_u_3d)
                     eye_3d = torch.eye(n, dtype=L_u_3d.dtype, device=L_u_3d.device).expand_as(L_u_3d)
                     Linv_u = torch.linalg.solve_triangular(L_u_3d, eye_3d, upper=False).reshape_as(
                         P_u_work
                     )
                     L_u = L_u_3d.reshape_as(P_u_work)
                 else:
-                    L_u = torch.linalg.cholesky(P_u_work)
+                    L_u = hpu_cholesky(P_u_work)
                     eye = torch.eye(n, dtype=L_u.dtype, device=L_u.device).expand_as(L_u)
                     Linv_u = torch.linalg.solve_triangular(L_u, eye, upper=False)
 
@@ -548,13 +549,13 @@ def _install_small_cholesky_hooks(
 
                 if hpu_path and P_u_work.ndim > 3:
                     P_u_3d = P_u_work.reshape(-1, n, n)
-                    L_u_3d = torch.linalg.cholesky(P_u_3d)
+                    L_u_3d = hpu_cholesky(P_u_3d)
                     eye_3d = torch.eye(n, dtype=L_u_3d.dtype, device=L_u_3d.device).expand_as(L_u_3d)
                     Linv_u = torch.linalg.solve_triangular(L_u_3d, eye_3d, upper=False).reshape_as(
                         P_u_work
                     )
                 else:
-                    L_u = torch.linalg.cholesky(P_u_work)
+                    L_u = hpu_cholesky(P_u_work)
                     eye = torch.eye(n, dtype=L_u.dtype, device=L_u.device).expand_as(L_u)
                     Linv_u = torch.linalg.solve_triangular(L_u, eye, upper=False)
 

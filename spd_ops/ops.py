@@ -18,6 +18,7 @@ from torch.autograd import Function
 from ._cpu import get_cpu_ext
 from .hpu_kernels import (
     _no_hpu_autocast,
+    hpu_cholesky,
     is_hpu_tensor,
     loewner_generic_hadamard_hpu,
     loewner_generic_hpu,
@@ -543,15 +544,57 @@ def loewner_power(
     return loewner_matrix(s, OP_POWER, exponent=exponent, threshold=threshold)
 
 
+def _resolve_loewner_cancellation_free(cancellation_free: Optional[bool]) -> bool:
+    if cancellation_free is not None:
+        return bool(cancellation_free)
+    try:
+        from spd_learn.functional.numerical import numerical_config
+
+        return bool(numerical_config.loewner_cancellation_free)
+    except (ImportError, AttributeError):
+        return True
+
+
+def _call_original_loewner_generic(
+    s: torch.Tensor,
+    s_modified: torch.Tensor,
+    s_derivative: torch.Tensor,
+    *,
+    epsilon: Optional[float] = None,
+    cancellation_free: Optional[bool] = None,
+) -> torch.Tensor:
+    from ._patch import get_original_loewner_generic
+
+    orig = get_original_loewner_generic()
+    try:
+        return orig(
+            s,
+            s_modified,
+            s_derivative,
+            epsilon=epsilon,
+            cancellation_free=cancellation_free,
+        )
+    except TypeError:
+        return orig(s, s_modified, s_derivative, epsilon=epsilon)
+
+
 def loewner_generic(
     s: torch.Tensor,
     s_modified: torch.Tensor,
     s_derivative: torch.Tensor,
     *,
     epsilon: Optional[float] = None,
+    cancellation_free: Optional[bool] = None,
 ) -> torch.Tensor:
     """Fused generic Loewner matrix with pairwise ``eps^{1/3}`` cutoff."""
-    if not s.is_complex() and s.dtype == s_modified.dtype == s_derivative.dtype:
+    use_relative = epsilon is not None or _resolve_loewner_cancellation_free(
+        cancellation_free
+    )
+    if (
+        use_relative
+        and not s.is_complex()
+        and s.dtype == s_modified.dtype == s_derivative.dtype
+    ):
         eps = (
             float(torch.finfo(s.dtype).eps ** (1.0 / 3.0))
             if epsilon is None
@@ -568,10 +611,12 @@ def loewner_generic(
         if _can_run_triton(s):
             return loewner_generic_triton(s, s_modified, s_derivative, eps)
 
-    from ._patch import get_original_loewner_generic
-
-    return get_original_loewner_generic()(
-        s, s_modified, s_derivative, epsilon=epsilon
+    return _call_original_loewner_generic(
+        s,
+        s_modified,
+        s_derivative,
+        epsilon=epsilon,
+        cancellation_free=cancellation_free,
     )
 
 
@@ -619,10 +664,15 @@ def loewner_generic_hadamard(
     G: torch.Tensor,
     *,
     epsilon: Optional[float] = None,
+    cancellation_free: Optional[bool] = None,
 ) -> torch.Tensor:
     """Fused generic ``K * G`` without materializing ``K``."""
+    use_relative = epsilon is not None or _resolve_loewner_cancellation_free(
+        cancellation_free
+    )
     if (
-        not s.is_complex()
+        use_relative
+        and not s.is_complex()
         and s.dtype == s_modified.dtype == s_derivative.dtype == G.dtype
     ):
         eps = (
@@ -641,7 +691,16 @@ def loewner_generic_hadamard(
         if _can_run_triton(s):
             return loewner_generic_hadamard_triton(s, s_modified, s_derivative, G, eps)
 
-    return loewner_generic(s, s_modified, s_derivative, epsilon=epsilon) * G
+    return (
+        loewner_generic(
+            s,
+            s_modified,
+            s_derivative,
+            epsilon=epsilon,
+            cancellation_free=cancellation_free,
+        )
+        * G
+    )
 
 
 def loewner_phi_hadamard(
@@ -1041,11 +1100,11 @@ def pairwise_airm_distance(
         hpu_path = is_hpu_tensor(P_sym)
         if hpu_path and P_sym.ndim > 3:
             P_3d = P_sym.reshape(-1, n, n)
-            L_3d = torch.linalg.cholesky(P_3d)
+            L_3d = hpu_cholesky(P_3d)
             eye_3d = torch.eye(n, dtype=L_3d.dtype, device=L_3d.device).expand_as(L_3d)
             Linv = torch.linalg.solve_triangular(L_3d, eye_3d, upper=False).reshape_as(P_sym)
         else:
-            L = torch.linalg.cholesky(P_sym)
+            L = hpu_cholesky(P_sym)
             eye = torch.eye(n, dtype=L.dtype, device=L.device).expand_as(L)
             Linv = torch.linalg.solve_triangular(L, eye, upper=False)
         # C_{..., i, j} = sym(Linv_{..., i} @ Q_{..., j} @ Linv_{..., i}^T)

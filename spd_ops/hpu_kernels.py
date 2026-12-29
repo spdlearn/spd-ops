@@ -352,11 +352,17 @@ def _generic_divided_diff_tensor(
 
 
 def _maybe_hpu_fuse(key: Tuple[Any, ...], fn: Callable[..., Any], device_type: str) -> Callable[..., Any]:
-    """Compile elementwise HPU pullback graphs into one Synapse TPC recipe when eager HPU is active."""
+    """Compile elementwise HPU pullback graphs into one Synapse TPC recipe when opt-in enabled.
+
+    Defaults to off (``SPD_OPS_HPU_FUSE=0``) because wrapping inner custom-op / backward
+    pullbacks in a nested ``torch.compile(..., backend="hpu_backend")`` adds graph-break
+    and recipe-launch overhead inside an outer compiled model on Gaudi2. Set
+    ``SPD_OPS_HPU_FUSE=1`` to opt in for uncompiled eager workloads.
+    """
     if (
         device_type != "hpu"
         or os.environ.get("PT_HPU_LAZY_MODE", "0") != "0"
-        or os.environ.get("SPD_OPS_HPU_FUSE", "1") in ("0", "false", "no")
+        or os.environ.get("SPD_OPS_HPU_FUSE", "0").lower() not in ("1", "true", "yes")
         or torch.compiler.is_compiling()
     ):
         return fn
@@ -545,6 +551,46 @@ def loewner_psi_hadamard_hpu(
 # ---------------------------------------------------------------------------
 
 
+def hpu_cholesky(X: torch.Tensor) -> torch.Tensor:
+    """Sync-free Cholesky on HPU via ``cholesky_ex(..., check_errors=False)``.
+
+    Avoids the blocking ``aten::_linalg_check_errors`` device-to-host sync inside
+    ``torch.linalg.cholesky`` on Gaudi2, routing directly to ``hpu_ops::cholesky_ex_card``.
+    On non-HPU devices, delegates to ``torch.linalg.cholesky`` unchanged.
+    """
+    if is_hpu_tensor(X):
+        L, _ = torch.linalg.cholesky_ex(X, check_errors=False)
+        return L
+    return torch.linalg.cholesky(X)
+
+
+def _hpu_cholesky_reduce_3d(
+    P_3d: torch.Tensor, Q_3d: torch.Tensor, *, precond: bool = False
+) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
+    """Sync-free 3-D Cholesky congruence reduction on HPU."""
+    from spd_learn.functional.numerical import get_epsilon
+
+    P_sym = 0.5 * (P_3d + P_3d.mT)
+    Q_sym = 0.5 * (Q_3d + Q_3d.mT)
+    d = d_inv = None
+    if precond:
+        diag_floor = get_epsilon(P_sym.dtype, "eigval_sqrt")
+        d_inv = P_sym.diagonal(dim1=-2, dim2=-1).clamp_min(diag_floor).sqrt()
+        d = d_inv.reciprocal()
+        scale = d.unsqueeze(-1) * d.unsqueeze(-2)
+        P_work = P_sym * scale
+        Q_work = Q_sym * scale
+    else:
+        P_work, Q_work = P_sym, Q_sym
+    L = hpu_cholesky(P_work)
+    n = L.shape[-1]
+    eye = torch.eye(n, dtype=L.dtype, device=L.device).expand_as(L)
+    Linv = torch.linalg.solve_triangular(L, eye, upper=False)
+    C = Linv @ Q_work @ Linv.mT
+    C = 0.5 * (C + C.mT)
+    return L, C, d, d_inv
+
+
 def hpu_gevd_3d(
     P: torch.Tensor,
     Q: torch.Tensor,
@@ -553,19 +599,41 @@ def hpu_gevd_3d(
     precond: bool = False,
     compute_B: bool = True,
 ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
-    """Run GEVD on contiguous 3-D ``[N, n, n]`` batches on HPU with autocast disabled."""
+    """Run sync-free GEVD on contiguous 3-D ``[N, n, n]`` batches on HPU with autocast disabled."""
     with _no_hpu_autocast(P.device.type):
-        if P.ndim <= 3:
-            return orig_gevd(P, Q, precond=precond, compute_B=compute_B)
-        # P and Q may carry different (broadcastable) batch shapes
         lead = torch.broadcast_shapes(P.shape[:-2], Q.shape[:-2])
         n = Q.shape[-1]
+        if P.ndim == 2 and Q.ndim == 2:
+            L, C, d, d_inv = _hpu_cholesky_reduce_3d(
+                P.unsqueeze(0), Q.unsqueeze(0), precond=precond
+            )
+            lam, U = torch.linalg.eigh(C)
+            A = (L @ U).mT
+            if d_inv is not None:
+                A = A * d_inv.unsqueeze(-2)
+            B = None
+            if compute_B:
+                B = torch.linalg.solve_triangular(L.mT, U, upper=True)
+                if d is not None:
+                    B = d.unsqueeze(-1) * B
+                B = B.squeeze(0)
+            return lam.squeeze(0), A.squeeze(0), B
+
         P_3d = P.expand(*lead, n, n).reshape(-1, n, n)
         Q_3d = Q.expand(*lead, n, n).reshape(-1, n, n)
-        lam_3d, A_3d, B_3d = orig_gevd(P_3d, Q_3d, precond=precond, compute_B=compute_B)
+        L_3d, C_3d, d_3d, d_inv_3d = _hpu_cholesky_reduce_3d(P_3d, Q_3d, precond=precond)
+        lam_3d, U_3d = torch.linalg.eigh(C_3d)
+        A_3d = (L_3d @ U_3d).mT
+        if d_inv_3d is not None:
+            A_3d = A_3d * d_inv_3d.unsqueeze(-2)
+        B = None
+        if compute_B:
+            B_3d = torch.linalg.solve_triangular(L_3d.mT, U_3d, upper=True)
+            if d_3d is not None:
+                B_3d = d_3d.unsqueeze(-1) * B_3d
+            B = B_3d.reshape(*lead, n, n)
         lam = lam_3d.reshape(*lead, n)
         A = A_3d.reshape(*lead, n, n)
-        B = B_3d.reshape(*lead, n, n) if B_3d is not None else None
         return lam, A, B
 
 
@@ -576,18 +644,19 @@ def hpu_gevd_eigvals_3d(
     *,
     precond: bool = False,
 ) -> torch.Tensor:
-    """Run eigenvalue-only GEVD on contiguous 3-D ``[N, n, n]`` batches on HPU."""
+    """Run sync-free eigenvalue-only GEVD on contiguous 3-D ``[N, n, n]`` batches on HPU."""
     with _no_hpu_autocast(P.device.type):
-        if P.ndim <= 3:
-            return orig_gevd_eigvals(P, Q, precond=precond)
         lead = torch.broadcast_shapes(P.shape[:-2], Q.shape[:-2])
         n = Q.shape[-1]
-        lam_3d = orig_gevd_eigvals(
-            P.expand(*lead, n, n).reshape(-1, n, n),
-            Q.expand(*lead, n, n).reshape(-1, n, n),
-            precond=precond,
-        )
-        return lam_3d.reshape(*lead, n)
+        if P.ndim == 2 and Q.ndim == 2:
+            _, C, _, _ = _hpu_cholesky_reduce_3d(
+                P.unsqueeze(0), Q.unsqueeze(0), precond=precond
+            )
+            return torch.linalg.eigvalsh(C).squeeze(0)
+        P_3d = P.expand(*lead, n, n).reshape(-1, n, n)
+        Q_3d = Q.expand(*lead, n, n).reshape(-1, n, n)
+        _, C_3d, _, _ = _hpu_cholesky_reduce_3d(P_3d, Q_3d, precond=precond)
+        return torch.linalg.eigvalsh(C_3d).reshape(*lead, n)
 
 
 # ---------------------------------------------------------------------------
@@ -602,9 +671,9 @@ class _CholeskyLogHPUFn(torch.autograd.Function):
             n = X.shape[-1]
             X_sym = 0.5 * (X + X.mT)
             if X_sym.ndim > 3:
-                L = torch.linalg.cholesky(X_sym.reshape(-1, n, n)).reshape_as(X_sym)
+                L = hpu_cholesky(X_sym.reshape(-1, n, n)).reshape_as(X_sym)
             else:
-                L = torch.linalg.cholesky(X_sym)
+                L = hpu_cholesky(X_sym)
             diag_L = torch.diagonal(L, dim1=-2, dim2=-1)
             log_diag = diag_L.clamp(min=threshold).log()
             eye_mask = torch.eye(n, dtype=torch.bool, device=L.device)

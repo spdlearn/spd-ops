@@ -999,3 +999,99 @@ def test_parallel_eigh_hook_parity_and_reversibility():
     for a, b in zip(out, ref):
         torch.testing.assert_close(a, b, rtol=1e-10, atol=1e-11)
     torch.testing.assert_close(d_ng, sl_func.airm_distance(P, Q), rtol=1e-12, atol=1e-12)
+
+
+# ---------------------------------------------------------------------------
+# 10. loewner_generic cancellation_free compatibility & HPU fuse default
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize("cancellation_free", [None, True, False])
+def test_loewner_generic_cancellation_free_matches_spd_learn(dtype, cancellation_free):
+    s = torch.tensor(
+        [[1e-7, 1e-6, 1e-4, 1e-4 + 1e-7, 0.5, 0.5 + 1e-10, 2.0]],
+        dtype=dtype,
+    )
+    thresh = 1e-4
+    s_mod = s.clamp(min=thresh)
+    s_der = (s > thresh).to(dtype)
+    G = _rand_sym(1, s.shape[-1], s.shape[-1], dtype=dtype, seed=101)
+
+    ref = sl_loewner.loewner_generic(
+        s, s_mod, s_der, cancellation_free=cancellation_free
+    )
+    got = spd_ops.loewner_generic(
+        s, s_mod, s_der, cancellation_free=cancellation_free
+    )
+    got_had = spd_ops.loewner_generic_hadamard(
+        s, s_mod, s_der, G, cancellation_free=cancellation_free
+    )
+    tol = {"rtol": 1e-5, "atol": 1e-6} if dtype == torch.float32 else {"rtol": 1e-12, "atol": 1e-13}
+    torch.testing.assert_close(got, ref, **tol)
+    torch.testing.assert_close(got_had, ref * G, **tol)
+
+
+def test_reeig_backward_with_spd_ops_enabled():
+    """ReEig (clamp_eigvals_eigen) calls loewner_generic(..., cancellation_free=False)."""
+    from spd_learn.modules import ReEig
+
+    X = _rand_spd(4, 12, 12, dtype=torch.float64, seed=102)
+    layer = ReEig(threshold=0.5)
+
+    x_ref = X.clone().requires_grad_(True)
+    y_ref = layer(x_ref)
+    y_ref.sum().backward()
+
+    with spd_ops.enabled():
+        x_got = X.clone().requires_grad_(True)
+        y_got = layer(x_got)
+        y_got.sum().backward()
+
+    torch.testing.assert_close(y_got, y_ref, rtol=1e-12, atol=1e-12)
+    torch.testing.assert_close(x_got.grad, x_ref.grad, rtol=1e-11, atol=1e-12)
+
+
+def test_hpu_fuse_defaults_to_opt_in(monkeypatch):
+    from spd_ops import hpu_kernels
+
+    monkeypatch.delenv("SPD_OPS_HPU_FUSE", raising=False)
+    monkeypatch.setenv("PT_HPU_LAZY_MODE", "0")
+    def fn(x):
+        return x + 1
+    assert hpu_kernels._maybe_hpu_fuse(("test_default_off",), fn, "hpu") is fn
+
+
+def test_hpu_cholesky_uses_sync_free_cholesky_ex(monkeypatch):
+    from spd_ops import hpu_kernels
+
+    P = _rand_spd(3, 6, 6, dtype=torch.float64, seed=103)
+    Q = _rand_spd(3, 6, 6, dtype=torch.float64, seed=104)
+    ref_L = torch.linalg.cholesky(P)
+    # On CPU (not HPU), behaves identically to torch.linalg.cholesky
+    torch.testing.assert_close(hpu_kernels.hpu_cholesky(P), ref_L)
+
+    # Stand-in HPU path: verify cholesky_ex(..., check_errors=False) is invoked
+    calls = []
+    orig_cholesky_ex = torch.linalg.cholesky_ex
+
+    def spy_cholesky_ex(A, *, upper=False, check_errors=False):
+        calls.append(check_errors)
+        return orig_cholesky_ex(A, upper=upper, check_errors=check_errors)
+
+    monkeypatch.setattr(hpu_kernels, "is_hpu_tensor", lambda t: True)
+    monkeypatch.setattr(torch.linalg, "cholesky_ex", spy_cholesky_ex)
+    got_L = hpu_kernels.hpu_cholesky(P)
+    assert calls == [False]
+    torch.testing.assert_close(got_L, ref_L)
+
+    # Verify hpu_gevd_3d & hpu_gevd_eigvals_3d match spd_learn _gevd
+    lam_ref, A_ref, B_ref = sl_gevd._gevd(P, Q, precond=True, compute_B=True)
+    lam_got, A_got, B_got = hpu_kernels.hpu_gevd_3d(P, Q, sl_gevd._gevd, precond=True, compute_B=True)
+    lam_ev = hpu_kernels.hpu_gevd_eigvals_3d(P, Q, sl_gevd._gevd_eigvals, precond=True)
+    torch.testing.assert_close(lam_got, lam_ref, rtol=1e-11, atol=1e-12)
+    torch.testing.assert_close(lam_ev, lam_ref, rtol=1e-11, atol=1e-12)
+    torch.testing.assert_close(A_got.mT @ (lam_got.unsqueeze(-1) * A_got), Q, rtol=1e-10, atol=1e-11)
+    torch.testing.assert_close(B_got.mT @ P @ B_got, torch.eye(6, dtype=torch.float64).expand(3, 6, 6), rtol=1e-10, atol=1e-11)
+
+
