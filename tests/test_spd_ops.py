@@ -999,3 +999,64 @@ def test_parallel_eigh_hook_parity_and_reversibility():
     for a, b in zip(out, ref):
         torch.testing.assert_close(a, b, rtol=1e-10, atol=1e-11)
     torch.testing.assert_close(d_ng, sl_func.airm_distance(P, Q), rtol=1e-12, atol=1e-12)
+
+
+# ---------------------------------------------------------------------------
+# 10. loewner_generic cancellation_free compatibility & HPU fuse default
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize("cancellation_free", [None, True, False])
+def test_loewner_generic_cancellation_free_matches_spd_learn(dtype, cancellation_free):
+    s = torch.tensor(
+        [[1e-7, 1e-6, 1e-4, 1e-4 + 1e-7, 0.5, 0.5 + 1e-10, 2.0]],
+        dtype=dtype,
+    )
+    thresh = 1e-4
+    s_mod = s.clamp(min=thresh)
+    s_der = (s > thresh).to(dtype)
+    G = _rand_sym(1, s.shape[-1], s.shape[-1], dtype=dtype, seed=101)
+
+    ref = sl_loewner.loewner_generic(
+        s, s_mod, s_der, cancellation_free=cancellation_free
+    )
+    got = spd_ops.loewner_generic(
+        s, s_mod, s_der, cancellation_free=cancellation_free
+    )
+    got_had = spd_ops.loewner_generic_hadamard(
+        s, s_mod, s_der, G, cancellation_free=cancellation_free
+    )
+    tol = {"rtol": 1e-5, "atol": 1e-6} if dtype == torch.float32 else {"rtol": 1e-12, "atol": 1e-13}
+    torch.testing.assert_close(got, ref, **tol)
+    torch.testing.assert_close(got_had, ref * G, **tol)
+
+
+def test_reeig_backward_with_spd_ops_enabled():
+    """ReEig (clamp_eigvals_eigen) calls loewner_generic(..., cancellation_free=False)."""
+    from spd_learn.modules import ReEig
+
+    X = _rand_spd(4, 12, 12, dtype=torch.float64, seed=102)
+    layer = ReEig(threshold=0.5)
+
+    x_ref = X.clone().requires_grad_(True)
+    y_ref = layer(x_ref)
+    y_ref.sum().backward()
+
+    with spd_ops.enabled():
+        x_got = X.clone().requires_grad_(True)
+        y_got = layer(x_got)
+        y_got.sum().backward()
+
+    torch.testing.assert_close(y_got, y_ref, rtol=1e-12, atol=1e-12)
+    torch.testing.assert_close(x_got.grad, x_ref.grad, rtol=1e-11, atol=1e-12)
+
+
+def test_hpu_fuse_defaults_to_opt_in(monkeypatch):
+    from spd_ops import hpu_kernels
+
+    monkeypatch.delenv("SPD_OPS_HPU_FUSE", raising=False)
+    monkeypatch.setenv("PT_HPU_LAZY_MODE", "0")
+    fn = lambda x: x + 1
+    assert hpu_kernels._maybe_hpu_fuse(("test_default_off",), fn, "hpu") is fn
+

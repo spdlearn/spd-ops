@@ -352,11 +352,17 @@ def _generic_divided_diff_tensor(
 
 
 def _maybe_hpu_fuse(key: Tuple[Any, ...], fn: Callable[..., Any], device_type: str) -> Callable[..., Any]:
-    """Compile elementwise HPU pullback graphs into one Synapse TPC recipe when eager HPU is active."""
+    """Compile elementwise HPU pullback graphs into one Synapse TPC recipe when opt-in enabled.
+
+    Defaults to off (``SPD_OPS_HPU_FUSE=0``) because wrapping inner custom-op / backward
+    pullbacks in a nested ``torch.compile(..., backend="hpu_backend")`` adds graph-break
+    and recipe-launch overhead inside an outer compiled model on Gaudi2. Set
+    ``SPD_OPS_HPU_FUSE=1`` to opt in for uncompiled eager workloads.
+    """
     if (
         device_type != "hpu"
         or os.environ.get("PT_HPU_LAZY_MODE", "0") != "0"
-        or os.environ.get("SPD_OPS_HPU_FUSE", "1") in ("0", "false", "no")
+        or os.environ.get("SPD_OPS_HPU_FUSE", "0").lower() not in ("1", "true", "yes")
         or torch.compiler.is_compiling()
     ):
         return fn
