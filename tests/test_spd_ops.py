@@ -1060,3 +1060,37 @@ def test_hpu_fuse_defaults_to_opt_in(monkeypatch):
     fn = lambda x: x + 1
     assert hpu_kernels._maybe_hpu_fuse(("test_default_off",), fn, "hpu") is fn
 
+
+def test_hpu_cholesky_uses_sync_free_cholesky_ex(monkeypatch):
+    from spd_ops import hpu_kernels
+
+    P = _rand_spd(3, 6, 6, dtype=torch.float64, seed=103)
+    Q = _rand_spd(3, 6, 6, dtype=torch.float64, seed=104)
+    ref_L = torch.linalg.cholesky(P)
+    # On CPU (not HPU), behaves identically to torch.linalg.cholesky
+    torch.testing.assert_close(hpu_kernels.hpu_cholesky(P), ref_L)
+
+    # Stand-in HPU path: verify cholesky_ex(..., check_errors=False) is invoked
+    calls = []
+    orig_cholesky_ex = torch.linalg.cholesky_ex
+
+    def spy_cholesky_ex(A, *, upper=False, check_errors=False):
+        calls.append(check_errors)
+        return orig_cholesky_ex(A, upper=upper, check_errors=check_errors)
+
+    monkeypatch.setattr(hpu_kernels, "is_hpu_tensor", lambda t: True)
+    monkeypatch.setattr(torch.linalg, "cholesky_ex", spy_cholesky_ex)
+    got_L = hpu_kernels.hpu_cholesky(P)
+    assert calls == [False]
+    torch.testing.assert_close(got_L, ref_L)
+
+    # Verify hpu_gevd_3d & hpu_gevd_eigvals_3d match spd_learn _gevd
+    lam_ref, A_ref, B_ref = sl_gevd._gevd(P, Q, precond=True, compute_B=True)
+    lam_got, A_got, B_got = hpu_kernels.hpu_gevd_3d(P, Q, sl_gevd._gevd, precond=True, compute_B=True)
+    lam_ev = hpu_kernels.hpu_gevd_eigvals_3d(P, Q, sl_gevd._gevd_eigvals, precond=True)
+    torch.testing.assert_close(lam_got, lam_ref, rtol=1e-11, atol=1e-12)
+    torch.testing.assert_close(lam_ev, lam_ref, rtol=1e-11, atol=1e-12)
+    torch.testing.assert_close(A_got.mT @ (lam_got.unsqueeze(-1) * A_got), Q, rtol=1e-10, atol=1e-11)
+    torch.testing.assert_close(B_got.mT @ P @ B_got, torch.eye(6, dtype=torch.float64).expand(3, 6, 6), rtol=1e-10, atol=1e-11)
+
+

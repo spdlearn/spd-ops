@@ -18,6 +18,7 @@ from torch.autograd import Function
 from ._cpu import get_cpu_ext
 from .hpu_kernels import (
     _no_hpu_autocast,
+    hpu_cholesky,
     is_hpu_tensor,
     loewner_generic_hadamard_hpu,
     loewner_generic_hpu,
@@ -1099,11 +1100,11 @@ def pairwise_airm_distance(
         hpu_path = is_hpu_tensor(P_sym)
         if hpu_path and P_sym.ndim > 3:
             P_3d = P_sym.reshape(-1, n, n)
-            L_3d = torch.linalg.cholesky(P_3d)
+            L_3d = hpu_cholesky(P_3d)
             eye_3d = torch.eye(n, dtype=L_3d.dtype, device=L_3d.device).expand_as(L_3d)
             Linv = torch.linalg.solve_triangular(L_3d, eye_3d, upper=False).reshape_as(P_sym)
         else:
-            L = torch.linalg.cholesky(P_sym)
+            L = hpu_cholesky(P_sym)
             eye = torch.eye(n, dtype=L.dtype, device=L.device).expand_as(L)
             Linv = torch.linalg.solve_triangular(L, eye, upper=False)
         # C_{..., i, j} = sym(Linv_{..., i} @ Q_{..., j} @ Linv_{..., i}^T)
