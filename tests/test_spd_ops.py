@@ -1057,7 +1057,8 @@ def test_hpu_fuse_defaults_to_opt_in(monkeypatch):
 
     monkeypatch.delenv("SPD_OPS_HPU_FUSE", raising=False)
     monkeypatch.setenv("PT_HPU_LAZY_MODE", "0")
-    fn = lambda x: x + 1
+    def fn(x):
+        return x + 1
     assert hpu_kernels._maybe_hpu_fuse(("test_default_off",), fn, "hpu") is fn
 
 
